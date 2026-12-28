@@ -15,7 +15,8 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.magic_rename import MagicRename
 from app.services.tmdb_rename import TMDB_MODE, get_rename_mode
 from app.models.drive_account import DriveAccount
-from app.services.resource_search import fetch_task_suggestions
+from app.services.drama_share_consecutive import standard_episode
+from app.services.resource_search import AGGREGATE_DRAMA_DRIVES, fetch_task_suggestions
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
 logger = logging.getLogger(__name__)
@@ -26,12 +27,14 @@ _RE_EPISODE_ONLY = re.compile(r"\b(?:E(?:P(?:ISODE)?)?|第)\s*0*(\d{1,4})\s*(?:�
 
 
 def _extract_episode_from_file(file_name: str, *, mr: Any = None) -> tuple[int | None, int | None]:
-    """用重命名规则替换文件名后提取季和集"""
+    """Extract the season and episode, preserving standard aggregate filenames."""
     text = str(file_name or "").strip()
     if not text:
         return None, None
     if mr is None:
         return None, None
+    if getattr(mr, "_aggregate", False) and (standard := standard_episode(text)):
+        return standard
     resolved_pattern = str(getattr(mr, "_resolved_pattern", "") or "").strip()
     resolved_replace = str(getattr(mr, "_resolved_replace", "") or "").strip()
     if not resolved_pattern and not resolved_replace:
@@ -89,7 +92,14 @@ def _is_auto_update_enabled(task: Any) -> bool:
     return bool(extra.get("auto_update_shareurl") or extra.get("auto_update_115_shareurl"))
 
 
+def _pick_aggregate_drive(task: Any) -> str | None:
+    drive = getattr(task, "_aggregate_drive", None)
+    return drive if drive in AGGREGATE_DRAMA_DRIVES and _task_extra(task).get("aggregate") is True else None
+
+
 def _pick_drive_type(db: Session, task: Any) -> str | None:
+    if aggregate_drive := _pick_aggregate_drive(task):
+        return aggregate_drive
     account_name = str(getattr(task, "account_name", "") or "").strip()
     if account_name:
         row = db.execute(select(DriveAccount.drive_type).where(DriveAccount.name == account_name)).scalars().first()
@@ -105,7 +115,7 @@ def is_auto_update_task(db: Session, task: Any, *, respect_toggle: bool = True) 
         return False
     if not _pick_drive_type(db, task):
         return False
-    if respect_toggle and not _is_auto_update_enabled(task):
+    if respect_toggle and not _pick_aggregate_drive(task) and not _is_auto_update_enabled(task):
         return False
     # 有TMDB时必须是tv类型，没TMDB时也允许自动换链
     tmdb_id = int(getattr(task, "tmdb_id", 0) or 0)
@@ -196,11 +206,11 @@ def _pick_suggestions_for_preview(
     return [s for s in suggestions if isinstance(s, dict) and str(s.get("shareurl") or "").strip()]
 
 
-def _search_candidates(db: Session, *, names: list[str], drive_type: str = "115", search_filter: str = "", search_exclude: str = "", search_date_from: str = "", search_filter_mode: str = "", search_exclude_mode: str = "") -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+def _search_candidates(db: Session, *, names: list[str], drive_type: str = "115", aggregate: bool = False, search_filter: str = "", search_exclude: str = "", search_date_from: str = "", search_filter_mode: str = "", search_exclude_mode: str = "") -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
     all_items: list[dict[str, Any]] = []
     db_changed = False
     for keyword in names:
-        items, changed, _msg = fetch_task_suggestions(db, keyword=keyword, deep=1, drive_type=drive_type, search_filter=search_filter, search_exclude=search_exclude, search_date_from=search_date_from, search_filter_mode=search_filter_mode, search_exclude_mode=search_exclude_mode)
+        items, changed, _msg = fetch_task_suggestions(db, keyword=keyword, deep=1, drive_type=drive_type, aggregate=aggregate, search_filter=search_filter, search_exclude=search_exclude, search_date_from=search_date_from, search_filter_mode=search_filter_mode, search_exclude_mode=search_exclude_mode)
         if changed:
             db_changed = True
         if isinstance(items, list):
@@ -241,7 +251,7 @@ def _search_candidates(db: Session, *, names: list[str], drive_type: str = "115"
     return filtered, db_changed, stats
 
 
-def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: bool = True, tried_shareurls: set[str] | None = None, fallback_candidates: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: bool = True, tried_shareurls: set[str] | None = None, fallback_candidates: list[dict[str, Any]] | None = None, min_size_override: str | None = None) -> dict[str, Any]:
     task_id = int(getattr(task, "id", 0) or 0)
     task_uid = str(getattr(task, "task_uid", "") or "").strip()
 
@@ -250,8 +260,12 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
 
     logger.info("自动换链：开始")
     drive_type = _pick_drive_type(db, task) or "quark"
+    aggregate = _pick_aggregate_drive(task) is not None
+    use_sharer_filters = not aggregate or drive_type == "quark"
 
     addition = _task_addition(task)
+    if min_size_override is not None:
+        addition['min_size'] = min_size_override
     from app.services.year_filter import active_filter_year
 
     filter_year = active_filter_year(addition)
@@ -276,9 +290,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     task_pattern = str(getattr(task, "pattern", "") or "").strip()
     task_replace = str(getattr(task, "replace", "") or "").strip()
     mr: MagicRename | None = None
-    addition_data = _task_addition(task)
-    if get_rename_mode(addition_data) == TMDB_MODE:
-        # TMDB 模式：只读对照结果，换链环节不改动编号
+    if aggregate or get_rename_mode(addition) == TMDB_MODE:
         from app.extensions.runtime.rename_engine import build_rename_engine
 
         mr = build_rename_engine(
@@ -287,12 +299,13 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                 "taskname": str(getattr(task, "taskname", "") or "").strip(),
                 "pattern": task_pattern,
                 "replace": task_replace,
-                "addition": addition_data,
+                "addition": addition,
+                "extra": {"aggregate": aggregate},
                 "tmdb_id": int(getattr(task, "tmdb_id", 0) or 0),
                 "tmdb_media_type": str(getattr(task, "tmdb_media_type", "") or ""),
             },
         )
-        if getattr(getattr(mr, "plan", None), "fatal_reason", None):
+        if not aggregate and getattr(getattr(mr, "plan", None), "fatal_reason", None):
             mr = None
     elif task_pattern or task_replace:
         try:
@@ -308,7 +321,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     tmdb_context = _load_tmdb_context(db, task)
 
     old_shareurl = str(getattr(task, "shareurl", "") or "").strip()
-    if not old_shareurl:
+    if not old_shareurl and not aggregate:
         return {"checked": False, "updated": False, "reason": "shareurl_empty"}
 
     filter_words_count = len([w for w in str(addition.get("filter_words") or "").split("|") if w.strip()])
@@ -321,7 +334,10 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     from app.models.task_savepath_snapshot import TaskSavepathSnapshot
     from sqlalchemy import select as sa_select
     tv_seasons = tmdb_context.detail.get("seasons") if tmdb_context is not None and isinstance(tmdb_context.detail, dict) else None
-    snapshot = db.execute(sa_select(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == str(getattr(task, "task_uid", "") or "").strip())).scalars().first()
+    if aggregate and hasattr(task, "_aggregate_snapshot"):
+        snapshot = task._aggregate_snapshot
+    else:
+        snapshot = db.execute(sa_select(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == str(getattr(task, "task_uid", "") or "").strip())).scalars().first()
     if snapshot is not None:
         saved_season = getattr(snapshot, "saved_latest_season", None)
         saved_episode = getattr(snapshot, "saved_latest_episode", None)
@@ -354,7 +370,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     if not search_names:
         return {"checked": False, "updated": False, "reason": "no_search_keyword"}
 
-    suggestions, suggestions_changed, search_stats = _search_candidates(db, names=search_names, drive_type=drive_type, search_filter=search_filter, search_exclude=search_exclude, search_date_from=search_date_from, search_filter_mode=search_filter_mode, search_exclude_mode=search_exclude_mode)
+    suggestions, suggestions_changed, search_stats = _search_candidates(db, names=search_names, drive_type=drive_type, aggregate=aggregate, search_filter=search_filter, search_exclude=search_exclude, search_date_from=search_date_from, search_filter_mode=search_filter_mode, search_exclude_mode=search_exclude_mode)
     for i, s in enumerate(suggestions[:10]):
         pass
     if suggestions:
@@ -381,7 +397,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
             if removed:
                 search_stats["skip_invalid"] = removed
             # 只看优选分享者过滤
-            preferred_only = bool(addition.get("preferred_only"))
+            preferred_only = use_sharer_filters and bool(addition.get("preferred_only"))
             if preferred_only:
                 from app.api.routes.system_settings import _get_setting
                 preferred_str = str(_get_setting(db, "preferred_sharers") or "").strip()
@@ -394,7 +410,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                         search_stats["skip_non_preferred"] = removed
             # 屏蔽分享者过滤（show_blocked=True 时跳过过滤，显示屏蔽分享者的结果）
             show_blocked = bool(addition.get("show_blocked"))
-            if not show_blocked:
+            if use_sharer_filters and not show_blocked:
                 from app.services.resource_search import filter_blocked_sharers
                 before_count = len(suggestions)
                 suggestions = filter_blocked_sharers(db, suggestions)
@@ -435,8 +451,8 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     # 读取过滤条件
     min_size_str = str(addition.get("min_size") or "").strip()
     filter_words_str = str(addition.get("filter_words") or "").strip()
-    from app.services.drama_share_consecutive import _parse_size
-    min_size = _parse_size(min_size_str) if min_size_str else 0
+    from app.services.drama_sizes import min_size_bytes
+    min_size = min_size_bytes(min_size_str)
     filter_words = [w.strip() for w in filter_words_str.split("|") if w.strip()] if filter_words_str else []
 
     preview_stats: dict[str, Any] = {
@@ -448,9 +464,11 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     }
 
     # 读取优选分享者
-    from app.api.routes.system_settings import _get_setting
-    preferred_str = str(_get_setting(db, "preferred_sharers") or "").strip()
-    preferred_set = {s.strip() for s in preferred_str.split("|") if s.strip()} if preferred_str else set()
+    preferred_set: set[str] = set()
+    if use_sharer_filters:
+        from app.api.routes.system_settings import _get_setting
+        preferred_str = str(_get_setting(db, "preferred_sharers") or "").strip()
+        preferred_set = {s.strip() for s in preferred_str.split("|") if s.strip()} if preferred_str else set()
 
     # 收集所有候选
     # 排序优先级：优选分享者 > 发布时间（最新优先）
@@ -495,7 +513,6 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
     best_episode: int | None = None
     best_pdir_fid: str | None = None
     best_taskname: str = ""
-    best_ep_to_name: dict[int, str] = {}
 
     # 备用候选池：跨轮保留，连贯性检查失败但有缺口后面集数的链接
     if fallback_candidates is None:
@@ -528,11 +545,12 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
         candidate_best_fid: str | None = None
         candidate_max_ep: int = 0
         candidate_best_ts: int = 0
+        candidate_season = None
         candidate_has_later: bool = False
         candidate_later_max_ep: int = 0
         candidate_later_fid: str | None = None
         candidate_later_ts: int = 0
-        candidate_later_ep_to_name: dict[int, str] = {}
+        candidate_later_season = None
         # 优先级关键词
         folder_priority_keywords = [w.strip().lower() for w in folder_priority.split("|") if w.strip()] if folder_priority else []
         folder_priority_is_any = str(folder_priority_mode or "all").strip().lower() == "any"
@@ -540,6 +558,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
         priority_candidate_best_fid: str | None = None
         priority_candidate_max_ep: int = 0
         priority_candidate_best_ts: int = 0
+        priority_candidate_season = None
         for file_list, fid, dir_updated_at, dir_name in groups:
             if not file_list:
                 continue
@@ -558,8 +577,10 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                         continue
                 except Exception:
                     pass
+            episode_seasons = {}
             is_consecutive, consecutive_episodes, max_ep = check_consecutive_episodes(
                 file_list,
+                episode_seasons=episode_seasons,
                 current_episode=current_ep_int,
                 min_size=min_size,
                 filter_words=filter_words,
@@ -569,14 +590,6 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                 mr=mr,
             )
             logger.info("  候选%d：文件夹：%s 文件数=%d %s", i+1, dir_name or fid[:8], len(file_list), "连贯 E%s-E%s" % (min(consecutive_episodes), max(consecutive_episodes)) if is_consecutive and consecutive_episodes else "不连贯")
-            # 找最高集数对应的文件名
-            ep_to_name: dict[int, str] = {}
-            for f in file_list:
-                fn = str(f.get("file_name") or f.get("name") or "").strip()
-                if fn:
-                    _, ep = _extract_episode_from_file(fn, mr=mr)
-                    if ep is not None:
-                        ep_to_name[ep] = fn
             group_ts = 0
             for f in file_list:
                 try:
@@ -601,18 +614,20 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                         priority_candidate_max_ep = ep
                         priority_candidate_best_ts = group_ts
                         priority_candidate_best_fid = fid
+                        priority_candidate_season = episode_seasons[ep]
                         logger.info("  候选%d：文件夹：%s 匹配优先级关键词，集=%d", i+1, dir_name or fid[:8], ep)
                 elif ep > candidate_max_ep or (ep == candidate_max_ep and group_ts > candidate_best_ts):
                     candidate_max_ep = ep
                     candidate_best_ts = group_ts
                     candidate_best_fid = fid
+                    candidate_season = episode_seasons[ep]
             elif max_ep > current_ep_int:
                 # 连贯性失败但有缺口后面的集数，记录为备用
                 if max_ep > candidate_later_max_ep or (max_ep == candidate_later_max_ep and group_ts > candidate_later_ts):
                     candidate_later_max_ep = max_ep
                     candidate_later_fid = fid
                     candidate_later_ts = group_ts
-                    candidate_later_ep_to_name = ep_to_name
+                    candidate_later_season = episode_seasons[max_ep]
                     candidate_has_later = True
             else:
                 pass
@@ -625,11 +640,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
             best_shareurl = shareurl
             best_pdir_fid = priority_candidate_best_fid
             best_taskname = str(suggestion.get("taskname") or suggestion.get("content") or "").strip()
-            best_file_name = ep_to_name.get(priority_candidate_max_ep, "")
-            if best_file_name:
-                best_season, best_episode = _extract_episode_from_file(best_file_name, mr=mr)
-            else:
-                best_season, best_episode = None, None
+            best_season, best_episode = priority_candidate_season, priority_candidate_max_ep
             logger.info("  候选%d：优先级候选通过，集=%s", i+1, best_episode)
             break
         elif candidate_best_fid is not None:
@@ -639,21 +650,12 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
             best_shareurl = shareurl
             best_pdir_fid = candidate_best_fid
             best_taskname = str(suggestion.get("taskname") or suggestion.get("content") or "").strip()
-            # 用最高集数对应的文件名提取季和集
-            best_file_name = ep_to_name.get(candidate_max_ep, "")
-            if best_file_name:
-                best_season, best_episode = _extract_episode_from_file(best_file_name, mr=mr)
-            else:
-                best_season, best_episode = None, None
+            best_season, best_episode = candidate_season, candidate_max_ep
             logger.info("  候选%d：候选通过，集=%s", i+1, best_episode)
             break
         elif candidate_has_later:
             # 备用候选池：不标记已尝试
-            later_file_name = candidate_later_ep_to_name.get(candidate_later_max_ep, "")
-            if later_file_name:
-                later_season, later_episode = _extract_episode_from_file(later_file_name, mr=mr)
-            else:
-                later_season, later_episode = None, None
+            later_season, later_episode = candidate_later_season, candidate_later_max_ep
             fallback_candidates.append({
                 "suggestion": suggestion,
                 "season": later_season,
@@ -677,6 +679,8 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
         fallback_candidates.sort(key=lambda x: (x["max_ep"], x["ts"]), reverse=False)
         for fb in fallback_candidates:
             fb_url = str(fb["suggestion"].get("shareurl") or "").strip()
+            if aggregate and AdapterRegistry.detect_drive_type(fb_url) != drive_type:
+                continue
             # 备选池候选不检查已尝试，因为进入备选池时已标记
             # 重新获取文件列表，走同样的连贯性检查
             fb_groups = fetch_share_file_list_grouped(db, fb_url, folder_filter=folder_filter, folder_exclude=folder_exclude, folder_filter_mode=folder_filter_mode, folder_exclude_mode=folder_exclude_mode, folder_priority=folder_priority, folder_priority_mode=folder_priority_mode, filter_year=filter_year)
@@ -685,6 +689,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
             fb_best_fid: str | None = None
             fb_max_ep: int = 0
             fb_best_ts: int = 0
+            fb_best_season = None
             for file_list, fid, dir_updated_at, dir_name in fb_groups:
                 if not file_list:
                     continue
@@ -701,8 +706,10 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                             continue
                     except Exception:
                         pass
+                episode_seasons = {}
                 is_consecutive, consecutive_episodes, max_ep = check_consecutive_episodes(
                     file_list,
+                    episode_seasons=episode_seasons,
                     current_episode=current_ep_int,
                     min_size=min_size,
                     filter_words=filter_words,
@@ -712,14 +719,6 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                     mr=mr,
                 )
                 logger.info("  备选池：文件夹：%s 文件数=%d %s", dir_name or fid[:8], len(file_list), "连贯 E%s-E%s" % (min(consecutive_episodes), max(consecutive_episodes)) if is_consecutive and consecutive_episodes else "不连贯")
-                # 找最高集数对应的文件名
-                fb_ep_to_name: dict[int, str] = {}
-                for f in file_list:
-                    fn = str(f.get("file_name") or f.get("name") or "").strip()
-                    if fn:
-                        _, ep = _extract_episode_from_file(fn, mr=mr)
-                        if ep is not None:
-                            fb_ep_to_name[ep] = fn
                 group_ts = 0
                 for f in file_list:
                     try:
@@ -734,6 +733,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                         fb_max_ep = ep
                         fb_best_ts = group_ts
                         fb_best_fid = fid
+                        fb_best_season = episode_seasons[ep]
             if fb_best_fid is not None:
                 # 备用候选连贯性检查通过，标记已尝试，从备选池移除，使用
                 if tried_shareurls is not None:
@@ -742,13 +742,7 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
                 best_shareurl = fb_url
                 best_pdir_fid = fb_best_fid
                 best_taskname = str(fb["suggestion"].get("taskname") or fb["suggestion"].get("content") or "").strip()
-                candidate_max_ep = fb_max_ep
-                # 用最高集数对应的文件名提取季和集
-                fb_best_file_name = fb_ep_to_name.get(fb_max_ep, "")
-                if fb_best_file_name:
-                    best_season, best_episode = _extract_episode_from_file(fb_best_file_name, mr=mr)
-                else:
-                    best_season, best_episode = None, None
+                best_season, best_episode = fb_best_season, fb_max_ep
                 logger.info("  备选池命中 集=%s", best_episode)
                 break
             else:
@@ -783,7 +777,8 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
         }
 
     task.shareurl = new_shareurl
-    db.flush()
+    if not aggregate:
+        db.flush()
 
     logger.info("自动换链：换链成功 集=%s", best_episode)
     return {
@@ -796,5 +791,5 @@ def resolve_drama_shareurl_update(db: Session, task: Any, *, respect_toggle: boo
         "season": best_season,
         "episode": best_episode,
         "taskname": best_taskname,
-        "db_changed": True,
+        "db_changed": not aggregate or bool(suggestions_changed),
     }

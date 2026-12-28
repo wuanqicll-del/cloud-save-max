@@ -1,5 +1,5 @@
 import { http } from '@/api/http'
-import type { OpenListConfig } from '@/types/openlist'
+import type { AggregateDefaults, OpenListConfig } from '@/types/openlist'
 import type { PathBrowseResponse } from '@/types/pathBrowse'
 
 export async function fetchOpenListConfig() {
@@ -7,7 +7,11 @@ export async function fetchOpenListConfig() {
   return data
 }
 
-export async function patchOpenListConfig(payload: { url?: string | null; token?: string | null }) {
+export async function patchOpenListConfig(payload: {
+  url?: string | null
+  token?: string | null
+  aggregate_defaults?: Partial<AggregateDefaults> | null
+}) {
   const { data } = await http.patch<OpenListConfig>('/openlist/config', payload)
   return data
 }

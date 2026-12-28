@@ -15,6 +15,8 @@ from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
+from app.services.aggregate_plan import aggregate_roles, edit_stage
+from app.services.sync_source_cleanup import discard_sync_cleanup
 
 
 def _local_sync_root() -> Path:
@@ -61,6 +63,20 @@ def get_sync_task(db: Session, sync_task_id: int) -> SyncTask:
     return task
 
 
+def validate_source_cleanup(task: SyncTask, delete_extras: bool) -> None:
+    if task.mode != 'one_way' or delete_extras:
+        raise bad_request('SYNC_CLEANUP_CONFLICT', '删除源文件仅支持单向同步，不能同时删除目标端多余文件')
+    if task.source_type != task.target_type:
+        return
+    paths = [posixpath.normpath('/' + p.replace('\\', '/').lstrip('/')) for p in (task.source_path, task.target_path)]
+    if task.source_type == 'local':
+        paths = [str((_local_sync_root() / p.lstrip('/')).resolve()) for p in paths]
+    else:
+        paths = [p.casefold() for p in paths]
+    if posixpath.commonpath(paths) in paths:
+        raise bad_request('SYNC_CLEANUP_OVERLAP', '删除源文件时，源目录和目标目录不能相同或互相包含')
+
+
 def create_sync_task(
     db: Session,
     *,
@@ -92,14 +108,24 @@ def create_sync_task(
         created_at=datetime.now(),
         updated_at=datetime.now()
     )
+    if (strategy or {}).get('delete_source_after_success') is True:
+        validate_source_cleanup(task, strategy.get('one_way_delete_extras', False))
     db.add(task)
     db.flush()
     _replace_drama_links(db, sync_task_uid=str(task.uid), drama_task_uids=drama_task_uids)
     return task
 
 
-def update_sync_task(db: Session, sync_task_id: int, **payload: Any) -> SyncTask:
+def update_sync_task(db: Session, sync_task_id: int, *, internal=False, **payload: Any) -> SyncTask:
     task = get_sync_task(db, sync_task_id)
+    if not internal:
+        for role in aggregate_roles(db).get(task.uid, []):
+            if role['managed']:
+                return edit_stage(db, task, role, payload)
+            owner = db.get(Task, role['task_id'])
+            if json.loads(owner.extra_json).get('_aggregate_pending'):
+                raise bad_request('AGGREGATE_PENDING', '请先完成待续接的聚合同步再编辑')
+    endpoints = (task.source_type, task.source_path, task.target_type, task.target_path)
     if "name" in payload and payload["name"] is not None:
         task.name = str(payload["name"]).strip()
     if "enabled" in payload and payload["enabled"] is not None:
@@ -119,6 +145,13 @@ def update_sync_task(db: Session, sync_task_id: int, **payload: Any) -> SyncTask
         task.target_path = tp
     if "strategy" in payload and payload["strategy"] is not None:
         task.strategy_json = json.dumps(payload["strategy"] or {}, ensure_ascii=False)
+    strategy = json.loads(task.strategy_json or '{}')
+    if strategy.get('delete_source_after_success') is True:
+        validate_source_cleanup(task, strategy.get('one_way_delete_extras', False))
+    if endpoints != (task.source_type, task.source_path, task.target_type, task.target_path) or (
+        payload.get('strategy') is not None and strategy.get('delete_source_after_success') is not True
+    ):
+        discard_sync_cleanup(db, task.uid)
     if "addition" in payload and payload["addition"] is not None:
         task.addition_json = json.dumps(payload["addition"] or {}, ensure_ascii=False)
     if "drama_task_uids" in payload:
@@ -163,6 +196,9 @@ def _replace_drama_links(db: Session, *, sync_task_uid: str, drama_task_uids: li
 
 def delete_sync_task(db: Session, sync_task_id: int) -> None:
     task = get_sync_task(db, sync_task_id)
+    if task.uid in aggregate_roles(db):
+        raise bad_request('AGGREGATE_LINKED', '该阶段仍被聚合追剧使用，请先解除关联')
+    discard_sync_cleanup(db, task.uid)
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.sync_task_uid == str(task.uid)).delete(synchronize_session=False)
     db.delete(task)
     db.flush()

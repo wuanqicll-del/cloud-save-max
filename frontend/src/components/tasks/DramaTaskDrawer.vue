@@ -2,6 +2,7 @@
 import { ElMessageBox } from 'element-plus'
 
 import { fetchTMDBDetail, searchTMDB } from '@/api/media'
+import { fetchOpenListConfig } from '@/api/openlist'
 import { browseDrive, fetchMagicRegex, fetchTasks, mkdirDrive, previewShare, validateShareLinksStream } from '@/api/tasks'
 import { fetchTMDBConfig } from '@/api/tmdb'
 import { fetchTaskSuggestions } from '@/api/resourceSearch'
@@ -10,13 +11,18 @@ import { fetchTaskTemplates, createTaskTemplate } from '@/api/taskTemplates'
 import type { TaskTemplate } from '@/api/taskTemplates'
 import type { DriveAccountItem, PluginItem } from '@/types/extensions'
 import type { TMDBBrief } from '@/types/media'
+import type { AggregateDefaults } from '@/types/openlist'
 import type { TaskSuggestionItem } from '@/types/resourceSearch'
-import type { SyncTaskItem } from '@/types/syncTasks'
+import type { SyncStrategy, SyncTaskItem } from '@/types/syncTasks'
 import type { DriveBrowseItem, MagicRegexRule, SharePreviewItem, TaskItem } from '@/types/tasks'
 import { detectDriveTypeByUrl } from '@/utils/driveType'
+import { sizeError, sizeExample, sizeHint } from '@/utils/dramaSizes'
 import { normalizeCloud189ShareUrl } from '@/utils/cloud189Share'
 import { SYNC_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
+import OpenListPathInput from '@/components/OpenListPathInput.vue'
+import { aggregatePathError, aggregatePathKeys, aggregatePathLabels, aggregateStages, aggregateStrategy, resolveAggregatePaths } from './aggregatePlan'
+import type { AggregatePathKey, AggregatePlan } from './aggregatePlan'
 
 const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p/w185'
 
@@ -54,6 +60,8 @@ const props = withDefaults(
     presetTaskname?: string
     presetTmdb?: { tmdb_id: number; tmdb_media_type: 'movie' | 'tv' } | null
     autoDeepSuggest?: boolean
+    aggregateProgress?: TaskItem['aggregate_progress']
+    aggregateRunning?: boolean
   }>(),
   {
     task: null,
@@ -85,6 +93,11 @@ const state = reactive({
   savepath: '',
   account_choice: '' as string,
   auto_update_shareurl: true,
+  aggregate: false,
+  aggregate_auto_update_shareurl: true,
+  quark_account_name: '',
+  quark_savepath: '',
+  aggregate_sync_uids: ['', '', ''],
   enabled: true,
   sync_task_uids: [] as string[],
   pattern: '' as string | null,
@@ -97,6 +110,9 @@ const state = reactive({
   addition: {} as Record<string, any>,
   extra: {} as Record<string, any>,
 })
+
+const preparingSave = ref(false)
+let ordinaryDestination: { account: string; path: string } | null = null
 
 const manualRunweekBackup = ref([] as number[])
 const autoRunweekDays = ref([] as number[])
@@ -145,6 +161,7 @@ const createSyncDialog = reactive({
   targetPath: '',
   overwrite: false,
   one_way_delete_extras: false,
+  delete_source_after_success: false,
   force_refresh: false,
 })
 
@@ -205,6 +222,71 @@ const tmdbLink = reactive({
 const activeAccounts = computed(() => {
   return props.accounts.filter((item) => Boolean(item.enabled) && item.runtime_status === 'active')
 })
+const mainAccounts = computed(() => activeAccounts.value.filter((item) => !state.aggregate || item.drive_type === '115'))
+const quarkAccounts = computed(() => activeAccounts.value.filter((item) => item.drive_type === 'quark'))
+const aggregateProgress = computed(() => props.aggregateProgress === undefined ? props.task?.aggregate_progress : props.aggregateProgress)
+const aggregateRunning = computed(() => props.aggregateRunning || aggregateProgress.value?.status === 'running')
+const aggregateLocked = computed(() => aggregateRunning.value || Boolean(aggregateProgress.value))
+const savedAggregatePlan = computed<AggregatePlan | undefined>(() => props.task?.extra?.aggregate === true ? props.task.extra.aggregate_plan : undefined)
+const legacyAggregate = computed(() => props.task?.extra?.aggregate === true && !savedAggregatePlan.value)
+const canEditAggregatePlan = computed(() => canSyncWrite.value && !aggregateLocked.value)
+const drivePathsLocked = computed(() => aggregateLocked.value || (state.aggregate && Boolean(savedAggregatePlan.value) && !canSyncWrite.value))
+const availableSyncTasks = computed(() => (props.syncTasks || []).filter((task) => !task.aggregate_roles?.some((role) => role.managed)))
+const aggregateDefaults = ref<AggregateDefaults | null>(null)
+const aggregateOverrides = ref<AggregatePlan['overrides']>({})
+const aggregateStrategyChanges = ref<Partial<SyncStrategy>[]>([{}, {}, {}])
+const aggregateAdvanced = ref(false)
+const aggregateDefaultsLoading = ref(false)
+const aggregateDefaultsError = ref('')
+let aggregateDefaultsRequest = 0
+
+const selectedAggregateTasks = computed(() => state.aggregate_sync_uids.map((uid) => props.syncTasks?.find((task) => task.uid === uid)))
+const aggregateStrategies = computed(() => aggregateStages.map((step, index) => ({
+  ...aggregateStrategy(aggregateDefaults.value?.[step.cleanup]),
+  ...savedAggregatePlan.value?.strategies[index],
+  ...(savedAggregatePlan.value && selectedAggregateTasks.value[index]?.strategy),
+})))
+const editedAggregateStrategies = computed(() => aggregateStrategies.value.map((strategy, index) => ({
+  ...strategy, ...aggregateStrategyChanges.value[index],
+})))
+const aggregatePaths = computed(() => aggregateDefaults.value
+  ? resolveAggregatePaths({ defaults: aggregateDefaults.value, overrides: aggregateOverrides.value }, state.savepath, state.quark_savepath)
+  : null)
+const aggregatePlanChanged = computed(() => {
+  if (!savedAggregatePlan.value || !props.task) return true
+  return state.savepath.trim() !== props.task.savepath || state.quark_savepath.trim() !== props.task.extra.quark_savepath ||
+    aggregatePathKeys.some((key) => aggregateOverrides.value[key] !== savedAggregatePlan.value?.overrides[key]) || aggregateStrategyChanges.value.some((changes, index) =>
+    Object.entries(changes).some(([key, value]) => value !== aggregateStrategies.value[index][key as keyof SyncStrategy]),
+  )
+})
+const aggregatePathMessage = computed(() => aggregatePaths.value ? aggregatePathError(aggregatePaths.value.paths) : '')
+
+function updateAggregateStrategy<K extends keyof SyncStrategy>(index: number, key: K, value: SyncStrategy[K]) {
+  if (canEditAggregatePlan.value) aggregateStrategyChanges.value[index][key] = value
+}
+
+function updateAggregateOverride(key: AggregatePathKey, path?: string) {
+  if (!canEditAggregatePlan.value) return
+  if (path === undefined) delete aggregateOverrides.value[key]
+  else aggregateOverrides.value[key] = path
+}
+
+async function loadAggregateDefaults() {
+  if (savedAggregatePlan.value || legacyAggregate.value || aggregateDefaultsLoading.value) return
+  const request = ++aggregateDefaultsRequest
+  aggregateDefaultsLoading.value = true
+  aggregateDefaultsError.value = ''
+  try {
+    const config = await fetchOpenListConfig()
+    if (request !== aggregateDefaultsRequest) return
+    if (config.aggregate_defaults) aggregateDefaults.value = config.aggregate_defaults
+    else aggregateDefaultsError.value = '请先在 OpenList 设置中配置聚合默认目录。'
+  } catch {
+    if (request === aggregateDefaultsRequest) aggregateDefaultsError.value = '无法读取 OpenList 聚合默认设置，请检查配置或重试。'
+  } finally {
+    if (request === aggregateDefaultsRequest) aggregateDefaultsLoading.value = false
+  }
+}
 
 // 是否设置了重命名规则（pattern和replace都有内容才算）
 const hasRenameRule = computed(() => {
@@ -215,7 +297,7 @@ const unavailableSelectedAccount = computed(() => {
   if (!state.account_choice) return null
   const name = String(state.account_choice || '').trim()
   if (!name) return null
-  if (activeAccounts.value.some((item) => item.name === name)) return null
+  if (mainAccounts.value.some((item) => item.name === name)) return null
   return props.accounts.find((item) => item.name === name) || { name, drive_type: '', enabled: false, runtime_status: null }
 })
 
@@ -232,7 +314,7 @@ const unavailableSelectedAccountLabel = computed(() => {
 const newSyncTasks = ref<SyncTaskItem[]>([])
 
 const sortedSyncTasks = computed(() => {
-  const all: Array<{ uid: string; name: string; enabled?: boolean; drama_task_uids?: string[] }> = [...(props.syncTasks || [])]
+  const all: Array<{ uid: string; name: string; enabled?: boolean; drama_task_uids?: string[] }> = [...availableSyncTasks.value]
   const existingUids = new Set(all.map((x) => x.uid))
   for (const t of newSyncTasks.value) {
     if (!existingUids.has(t.uid)) {
@@ -275,6 +357,7 @@ const activeMagicRule = computed(() => {
 const drivePicker = reactive({
   visible: false,
   loading: false,
+  target: 'main' as 'main' | 'quark',
   dirPath: '',
   pdir_fid: '' as string,
   drive_type: '' as string,
@@ -298,6 +381,32 @@ const sharePicker = reactive({
   // Set when the backend blocks the currently opened directory (or cannot resolve a year for it).
   yearFilterReason: '' as string,
 })
+
+function changeAggregateMode(enabled: boolean) {
+  resetSuggestions()
+  authorMenu.visible = false
+  shareAuto.runId += 1
+  if (shareAuto.timer) clearTimeout(shareAuto.timer)
+  autoFill.loading = false
+  if (!enabled) {
+    if (ordinaryDestination) {
+      state.account_choice = ordinaryDestination.account
+      state.savepath = ordinaryDestination.path
+    }
+    return
+  }
+  ordinaryDestination = { account: state.account_choice, path: state.savepath }
+  const driveType = driveTypeForAccountName(state.account_choice)
+  if (driveType === 'quark') {
+    state.quark_account_name ||= state.account_choice
+    state.quark_savepath ||= state.savepath
+  }
+  if (driveType !== '115' && state.account_choice) {
+    state.account_choice = ''
+    state.savepath = ''
+  }
+  if (!aggregateDefaults.value) void loadAggregateDefaults()
+}
 
 const shareAuto = reactive({
   timer: null as any,
@@ -400,6 +509,8 @@ function resetSuggestions() {
   taskSuggestions.lastQuery = ''
   taskSuggestions.lastDeep = 0
   taskSuggestions.selectedItem = null
+  taskSuggestions._abortController?.abort()
+  taskSuggestions._abortController = null
   if (taskSuggestions.hideTimer) {
     clearTimeout(taskSuggestions.hideTimer)
     taskSuggestions.hideTimer = null
@@ -782,7 +893,8 @@ async function verifySuggestions(runId: number, items: TaskSuggestionItemExt[]) 
         filteredInvalid++
         return
       }
-      const author = (row.share_author_name || '').trim()
+      const filterSharer = !state.aggregate || detectDriveTypeByUrl(orig.shareurl) === 'quark'
+      const author = filterSharer ? (row.share_author_name || '').trim() : ''
       if (!state.addition.show_blocked && author && sharerFilterConfig.blocked.includes(author)) {
         filteredInvalid++
         return
@@ -791,7 +903,7 @@ async function verifySuggestions(runId: number, items: TaskSuggestionItemExt[]) 
       const isPreferred = author ? sharerFilterConfig.preferred.includes(author) : false
       orig.is_preferred_sharer = isPreferred
       orig.is_blocked_sharer = author ? sharerFilterConfig.blocked.includes(author) : false
-      if (state.addition.preferred_only && !isPreferred) {
+      if (filterSharer && state.addition.preferred_only && !isPreferred) {
         filteredInvalid++
         return
       }
@@ -824,7 +936,7 @@ async function searchSuggestions(deep: 0 | 1) {
   const q = sanitizeSuggestionQuery(state.taskname)
   if (q.length < 2) return
   // 深度搜索必须先选择账号
-  if (deep === 1 && !state.account_choice) {
+  if (deep === 1 && !state.aggregate && !state.account_choice) {
     ElMessage.warning('请先选择使用的账号')
     return
   }
@@ -836,13 +948,13 @@ async function searchSuggestions(deep: 0 | 1) {
   taskSuggestions.runId += 1
   const runId = taskSuggestions.runId
   try {
-    let driveType: string | null = null
-    if (deep === 1) {
+    let driveType: string | null = state.aggregate ? '__aggregate_drama__' : null
+    if (!state.aggregate && deep === 1) {
       driveType = driveTypeForAccountName(state.account_choice)
     }
     const data = await fetchTaskSuggestions(q, deep, driveType, state.addition?.search_filter || '', state.addition?.search_exclude || '', state.addition?.search_date_from || '', state.addition?.search_filter_mode || '', state.addition?.search_exclude_mode || '', state.addition?.show_blocked)
     if (runId !== taskSuggestions.runId) return
-    const rawItems = (data.data || []).filter((x) => x && x.shareurl)
+    const rawItems = (data.data || []).filter((item) => item?.shareurl && (!state.aggregate || ['115', 'quark'].includes(detectDriveTypeByUrl(item.shareurl) || '')))
     taskSuggestions.notice = String((data as any)?.message || '').trim()
     // 先不显示结果，等验证完才增量显示有效的（和夸克自动转存一致）
     taskSuggestions.items = []
@@ -950,7 +1062,7 @@ async function removeSharerFromBlocked(name: string) {
 async function handleAuthorCommand(cmd: string) {
   const item = authorMenu.item
   authorMenu.visible = false
-  if (!item) return
+  if (!item || (state.aggregate && detectDriveTypeByUrl(item.shareurl) !== 'quark')) return
   const author = (item.share_author_name || '').trim()
   if (!author) return
   const { updateSharerFilterSettings } = await import('@/api/systemSettings')
@@ -1011,7 +1123,7 @@ function removeSyncTaskUid(uid: string) {
 }
 
 function openCreateSyncTask() {
-  createSyncDialog.name = state.taskname || ''
+  createSyncDialog.name = state.taskname
   createSyncDialog.mode = 'one_way'
   createSyncDialog.sourceType = 'openlist'
   createSyncDialog.sourcePath = ''
@@ -1019,6 +1131,7 @@ function openCreateSyncTask() {
   createSyncDialog.targetPath = ''
   createSyncDialog.overwrite = false
   createSyncDialog.one_way_delete_extras = false
+  createSyncDialog.delete_source_after_success = false
   createSyncDialog.force_refresh = false
   createSyncDialog.visible = true
 }
@@ -1080,6 +1193,10 @@ async function submitCreateSyncTask() {
   if (!createSyncDialog.name.trim()) return ElMessage.warning('请输入同步任务名称')
   if (!createSyncDialog.sourcePath.trim()) return ElMessage.warning('请输入源路径')
   if (!createSyncDialog.targetPath.trim()) return ElMessage.warning('请输入目标路径')
+  const deleteSource = createSyncDialog.mode === 'one_way' && createSyncDialog.delete_source_after_success
+  if (deleteSource && createSyncDialog.one_way_delete_extras) {
+    return ElMessage.warning('删除源文件与删除目标端多余文件不能同时启用')
+  }
   pendingUidCounter++
   const tempUid = `__pending_${pendingUidCounter}__`
   const pending: PendingSyncTask = {
@@ -1091,6 +1208,7 @@ async function submitCreateSyncTask() {
     strategy: {
       overwrite: createSyncDialog.overwrite,
       one_way_delete_extras: createSyncDialog.one_way_delete_extras,
+      delete_source_after_success: deleteSource,
       force_refresh: createSyncDialog.force_refresh,
       concurrency: 4,
       request_interval_seconds: 0,
@@ -1098,9 +1216,7 @@ async function submitCreateSyncTask() {
     },
   }
   pendingSyncTasks.value.push(pending)
-  const uids = [...(state.sync_task_uids || [])]
-  uids.push(tempUid)
-  state.sync_task_uids = uids
+  state.sync_task_uids.push(tempUid)
   createSyncDialog.visible = false
   ElMessage.success('已暂存，保存追剧任务后生效')
 }
@@ -1185,12 +1301,12 @@ function currentDrivePathLabel() {
 
 async function browseDriveDir(dir_path: string) {
   drivePicker.loading = true
-  const account_name = state.account_choice || null
+  const account_name = saveAccount(drivePicker.target)
   try {
     const data = await browseDrive({
       dir_path,
       account_name,
-      shareurl: state.shareurl || null,
+      shareurl: state.aggregate ? null : state.shareurl || null,
       max_items: 200,
     })
     drivePicker.dirPath = data.dir_path || dir_path
@@ -1223,6 +1339,14 @@ function isCloud139HashShareurl(shareurl: string) {
 function getShareurl(shareurl: string, dir?: { fid?: string; name?: string }) {
   const raw = String(shareurl || '').trim()
   const fid = String(dir?.fid || '').trim()
+  if (state.aggregate && detectDriveTypeByUrl(raw) === '115') {
+    const [head, fragment = ''] = raw.split('#', 2)
+    const password = fragment.match(/^[^&#\s/]+$/)?.[0]
+    const root = password && !/[?&]password=/.test(head)
+      ? `${head}${head.includes('?') ? '&' : '?'}password=${password}`
+      : head
+    return fid && fid !== '0' ? `${root}#/list/share/${fid}` : root
+  }
   if (isCloud139HashShareurl(raw)) {
     const [head, fragment = ''] = raw.split('#', 2)
     if (fragment) {
@@ -1473,6 +1597,20 @@ function syncState() {
   }
   autoFill.loading = false
   shareAuto.lastResolved = ''
+  ordinaryDestination = null
+  const extra = props.task?.extra
+  state.aggregate = extra?.aggregate === true
+  state.aggregate_auto_update_shareurl = !state.aggregate || extra?.auto_update_shareurl !== false
+  state.quark_account_name = extra?.quark_account_name ?? ''
+  state.quark_savepath = extra?.quark_savepath ?? ''
+  state.aggregate_sync_uids = aggregateStages.map((_, index) => extra?.aggregate_sync_uids?.[index] || '')
+  aggregateDefaultsRequest += 1
+  aggregateDefaultsLoading.value = false
+  aggregateDefaultsError.value = ''
+  aggregateDefaults.value = savedAggregatePlan.value?.defaults ?? null
+  aggregateOverrides.value = { ...savedAggregatePlan.value?.overrides }
+  aggregateStrategyChanges.value = [{}, {}, {}]
+  aggregateAdvanced.value = false
   if (props.task) {
     state.taskname = props.task.taskname
     shareAuto.lastResolved = String(props.task.shareurl || '').trim()
@@ -1588,8 +1726,9 @@ watch(
 
 watch(
   () => [props.modelValue, props.task, props.plugins, props.syncTasks] as const,
-  async ([visible]) => {
+  async ([visible, task], previous) => {
     if (!visible) return
+    if ((state.aggregate || task?.extra?.aggregate) && previous?.[0] && previous[1] === task) return
     syncState()
     refreshMagicRegex()
     try {
@@ -1678,22 +1817,81 @@ function closeDrawer() {
 
 function buildExtraPayload() {
   const extra = clone(state.extra || {})
+  delete extra.aggregate_plan
   extra.runweek_mode = state.runweek_mode
   extra.runweek = state.runweek_mode === 'auto' ? [] : clone(state.runweek || [])
-  extra.auto_update_shareurl = hasRenameRule.value ? Boolean(state.auto_update_shareurl) : false
+  extra.auto_update_shareurl = state.aggregate
+    ? state.aggregate_auto_update_shareurl
+    : hasRenameRule.value && state.auto_update_shareurl
+  if (state.aggregate) {
+    extra.aggregate = true
+    extra.quark_account_name = state.quark_account_name
+    extra.quark_savepath = drivePathsLocked.value ? props.task?.extra.quark_savepath ?? state.quark_savepath : state.quark_savepath.trim()
+    if (legacyAggregate.value || savedAggregatePlan.value) extra.aggregate_sync_uids = [...state.aggregate_sync_uids]
+    else delete extra.aggregate_sync_uids
+    if (!legacyAggregate.value && aggregateDefaults.value && canEditAggregatePlan.value && aggregatePlanChanged.value) {
+      extra.aggregate_plan = {
+        defaults: aggregateDefaults.value,
+        overrides: { ...aggregateOverrides.value },
+        strategies: editedAggregateStrategies.value,
+      } satisfies AggregatePlan
+    }
+  } else {
+    if (extra.aggregate) extra.aggregate = false
+    delete extra.quark_account_name
+    delete extra.quark_savepath
+    delete extra.aggregate_sync_uids
+  }
   return extra
 }
 
 function validateBeforeSubmit() {
   const missing: string[] = []
   if (!String(state.taskname || '').trim()) missing.push('任务名称')
-  if (!String(state.shareurl || '').trim()) missing.push('分享链接')
-  if (!String(state.savepath || '').trim()) missing.push('保存路径（savepath）')
+  const shareurl = state.shareurl.trim()
+  if (!state.aggregate && !shareurl) missing.push('分享链接')
+  if (!state.savepath.trim()) missing.push(state.aggregate ? '115 保存路径' : '保存路径（savepath）')
+  if (state.aggregate) {
+    if (!mainAccounts.value.some((item) => item.name === state.account_choice)) missing.push('可用的 115 账号')
+    if (!quarkAccounts.value.some((item) => item.name === state.quark_account_name)) missing.push('可用的夸克账号')
+    if (!state.quark_savepath.trim()) missing.push('夸克保存路径')
+  }
   if (missing.length) {
     ElMessageBox.alert(`请先填写：${missing.join('、')}`, '提示', {
       type: 'warning',
       confirmButtonText: '知道了',
     })
+    return false
+  }
+  if (state.aggregate) {
+    const driveType = detectDriveTypeByUrl(shareurl)
+    if (shareurl && driveType !== '115' && driveType !== 'quark') {
+      ElMessage.warning('聚合追剧仅支持 115 或夸克分享链接，也可以留空自动搜索')
+      return false
+    }
+    if (legacyAggregate.value) {
+      const original = props.task?.extra.aggregate_sync_uids || []
+      if (state.aggregate_sync_uids.some((uid, index) => uid !== original[index])) {
+        const uids = state.aggregate_sync_uids
+        if (new Set(uids).size !== aggregateStages.length || uids.some((uid) => !availableSyncTasks.value.some((task) => task.uid === uid && task.enabled))) {
+          ElMessage.warning('下载、上传和入库必须使用三个不同且已启用的同步任务')
+          return false
+        }
+      }
+    } else if (aggregatePlanChanged.value && (canEditAggregatePlan.value || !savedAggregatePlan.value)) {
+      const error = !canEditAggregatePlan.value ? '需要同步任务写入权限才能创建聚合的三个阶段。'
+        : !aggregateDefaults.value ? aggregateDefaultsError.value || '请等待加载 OpenList 聚合默认设置。'
+        : aggregatePathMessage.value || (editedAggregateStrategies.value.some((strategy) => strategy.one_way_delete_extras && strategy.delete_source_after_success)
+          ? '传输成功后删除源文件不能与删除目标端多余文件同时启用。' : '')
+      if (error) {
+        ElMessage.warning(error)
+        return false
+      }
+    }
+  }
+  const error = sizeError(state.addition.min_size)
+  if (error) {
+    ElMessage.warning(error)
     return false
   }
   const filterYear = String((state.addition as any).filter_year ?? '').trim()
@@ -1711,10 +1909,27 @@ function validateBeforeSubmit() {
 }
 
 async function submit() {
+  if (preparingSave.value || props.submitting || aggregateRunning.value) return
   if (!validateBeforeSubmit()) return
+  preparingSave.value = true
+  try {
+    await saveTask()
+  } finally {
+    preparingSave.value = false
+  }
+}
 
-  // 没有重命名规则时弹出确认框
-  if (!hasRenameRule.value) {
+async function saveTask() {
+  if (!state.aggregate && savedAggregatePlan.value) {
+    try {
+      await ElMessageBox.confirm('关闭后将解除聚合，三个阶段会保留为独立同步任务，文件不变。', '关闭聚合追剧', {
+        confirmButtonText: '确认关闭', cancelButtonText: '取消', type: 'warning',
+      })
+    } catch {
+      return
+    }
+  }
+  if (!state.aggregate && !hasRenameRule.value) {
     try {
       await ElMessageBox.confirm(
         '不设置重命名规则将无法显示当前进度且关闭连贯性检查和自动换链',
@@ -1735,12 +1950,11 @@ async function submit() {
   const shareurl = (normalizedShare?.url || state.shareurl).trim()
   if (shareurl !== state.shareurl.trim()) state.shareurl = shareurl
 
-  // 先创建暂存的同步任务
-  if (pendingSyncTasks.value.length) {
+  const pending = state.aggregate ? [] : pendingSyncTasks.value.filter((task) => state.sync_task_uids.includes(task.tempUid))
+  if (pending.length) {
     try {
       const { createSyncTask } = await import('@/api/syncTasks')
-      const createdUids: string[] = []
-      for (const p of pendingSyncTasks.value) {
+      for (const p of pending) {
         const result = await createSyncTask({
           name: p.name,
           enabled: true,
@@ -1748,18 +1962,13 @@ async function submit() {
           source: p.source,
           target: p.target,
           strategy: p.strategy,
-          drama_task_uids: props.task?.task_uid ? [String(props.task.task_uid)] : [],
+          drama_task_uids: props.task?.task_uid ? [props.task.task_uid] : [],
         })
-        if (result?.uid) {
-          createdUids.push(p.tempUid, result.uid)
-        }
+        if (!result?.uid) throw new Error('创建的同步任务未返回标识')
+        state.sync_task_uids = state.sync_task_uids.map((uid) => uid === p.tempUid ? result.uid : uid)
+        newSyncTasks.value.push(result)
+        pendingSyncTasks.value = pendingSyncTasks.value.filter((task) => task.tempUid !== p.tempUid)
       }
-      // 替换临时标识为真实标识
-      state.sync_task_uids = state.sync_task_uids.map((uid) => {
-        const idx = createdUids.indexOf(uid)
-        return idx >= 0 ? createdUids[idx + 1] : uid
-      })
-      pendingSyncTasks.value = []
     } catch (e: any) {
       ElMessage.error(e?.message || '创建同步任务失败')
       return
@@ -1767,7 +1976,7 @@ async function submit() {
   }
 
   // 删除被移除的已保存同步任务
-  if (removedSyncTaskUids.value.length) {
+  if (!state.aggregate && removedSyncTaskUids.value.length) {
     try {
       const { deleteSyncTask } = await import('@/api/syncTasks')
       for (const uid of removedSyncTaskUids.value) {
@@ -1784,8 +1993,8 @@ async function submit() {
     task_type: 'drama',
     taskname: state.taskname.trim(),
     shareurl,
-    savepath: state.savepath.trim(),
-    sync_task_uids: [...(state.sync_task_uids || [])],
+    savepath: drivePathsLocked.value ? props.task?.savepath ?? state.savepath : state.savepath.trim(),
+    ...(!state.aggregate && { sync_task_uids: [...state.sync_task_uids] }),
     pattern: state.pattern ? String(state.pattern).trim() : null,
     replace: state.replace ? String(state.replace).trim() : null,
     ignore_extension: Boolean(state.ignore_extension),
@@ -1798,11 +2007,22 @@ async function submit() {
   })
 }
 
-async function createSaveDir() {
-  const path = String(state.savepath || '').trim()
+function saveAccount(target: 'main' | 'quark') {
+  return (target === 'quark' ? state.quark_account_name : state.account_choice) || null
+}
+
+function savePath(target: 'main' | 'quark') {
+  return target === 'quark' ? state.quark_savepath : state.savepath
+}
+
+async function createSaveDir(target: 'main' | 'quark') {
+  if (drivePathsLocked.value) return
+  const account_name = saveAccount(target)
+  if (state.aggregate && !account_name) return ElMessage.warning('请先选择对应的网盘账号')
+  const path = savePath(target).trim()
   if (!path) return ElMessage.warning('请先输入或选择保存路径')
   try {
-    await mkdirDrive({ dir_path: path, account_name: state.account_choice || null, shareurl: state.shareurl || null })
+    await mkdirDrive({ dir_path: path, account_name, shareurl: state.aggregate ? null : state.shareurl || null })
     ElMessage.success('目录已创建')
   } catch (e: any) {
     if (e?.message?.includes('已存在') || e?.message?.includes('exist')) {
@@ -1813,14 +2033,19 @@ async function createSaveDir() {
   }
 }
 
-async function openDrivePicker() {
+async function openDrivePicker(target: 'main' | 'quark') {
+  if (drivePathsLocked.value) return
+  if (state.aggregate && !saveAccount(target)) return ElMessage.warning('请先选择对应的网盘账号')
+  drivePicker.target = target
   drivePicker.visible = true
   drivePicker.sortBy = 'file_name'
   drivePicker.sortOrder = 'asc'
   drivePicker.mobileSort = 'file_name:asc'
   drivePicker.paths = []
+  drivePicker.pdir_fid = ''
+  drivePicker.items = []
   await getTmdbDetailForCurrent()
-  await browseDriveDir(state.savepath || '/')
+  await browseDriveDir(savePath(target) || '/')
 }
 
 async function refreshDrivePicker() {
@@ -1828,7 +2053,7 @@ async function refreshDrivePicker() {
     await browseDriveDir(drivePicker.pdir_fid)
     return
   }
-  await browseDriveDir(state.savepath || '/')
+  await browseDriveDir(savePath(drivePicker.target) || '/')
 }
 
 function driveNavigateTo(fid: string, name?: string, opts?: { sliceToIndex?: number }) {
@@ -1902,12 +2127,14 @@ function driveSavepathHint() {
 }
 
 function useCurrentDrivePath(withTaskname: boolean) {
+  if (drivePathsLocked.value) return
   const base = currentDrivePathLabel()
-  if (withTaskname && state.taskname.trim()) {
-    const hint = driveSavepathHint() || state.taskname.trim()
-    state.savepath = `${base}/${hint}`.replace(/\/+/g, '/')
+  const hint = withTaskname ? driveSavepathHint() : ''
+  const path = hint ? `${base}/${hint}`.replace(/\/+/g, '/') : base
+  if (drivePicker.target === 'quark') {
+    state.quark_savepath = path
   } else {
-    state.savepath = base
+    state.savepath = path
   }
   drivePicker.visible = false
 }
@@ -1918,12 +2145,22 @@ async function openSharePicker(overrideUrl?: string) {
     ElMessage.warning('请先填写分享链接')
     return
   }
+  if (state.aggregate) {
+    const driveType = detectDriveTypeByUrl(url)
+    if (driveType !== '115' && driveType !== 'quark') {
+      return ElMessage.warning('聚合追剧仅支持 115 或夸克分享链接')
+    }
+    if (!saveAccount(driveType === 'quark' ? 'quark' : 'main')) {
+      return ElMessage.warning(`请先选择${driveType === 'quark' ? '夸克' : ' 115 '}账号`)
+    }
+  }
   sharePicker.visible = true
   sharePicker.root_shareurl = getShareurl(url, { fid: '0' })
   sharePicker.shareurl = url
   sharePicker.sharerName = ''
   sharePicker.isPreferredSharer = false
   sharePicker.yearFilterReason = ''
+  sharePicker.items = []
   const fid = extractShareFid(sharePicker.shareurl)
   sharePicker.stack = fid ? [{ name: '当前目录', pdir_fid: fid }] : []
   await refreshSharePicker(null)
@@ -1933,16 +2170,19 @@ async function refreshSharePicker(pdir_fid: string | null) {
   sharePicker.loading = true
   sharePicker.yearFilterReason = ''
   try {
-    const account_name = state.account_choice || null
+    const isQuark = detectDriveTypeByUrl(sharePicker.shareurl) === 'quark'
+    const target = state.aggregate && isQuark ? 'quark' : 'main'
     const data = await previewShare({
       shareurl: sharePicker.shareurl,
-      account_name,
+      account_name: saveAccount(target),
+      primary_account_name: target === 'quark' ? saveAccount('main') : undefined,
+      aggregate: state.aggregate || undefined,
       pdir_fid: pdir_fid ?? undefined,
       max_items: 200,
       taskname: state.taskname || undefined,
       pattern: state.pattern || undefined,
       replace: state.replace || undefined,
-      savepath: state.savepath || undefined,
+      savepath: target === 'quark' && !saveAccount('main') ? undefined : savePath('main') || undefined,
       ignore_extension: state.ignore_extension,
       min_size: state.addition?.min_size || undefined,
       filter_words: state.addition?.filter_words || undefined,
@@ -1966,7 +2206,7 @@ async function refreshSharePicker(pdir_fid: string | null) {
     sharePicker.pdir_fid = data.pdir_fid || null
     sharePicker.yearFilterReason = String(data.year_filter_reason || '').trim()
     sharePicker.items = data.items || []
-    if (data.share_author_name) {
+    if (data.share_author_name && (!state.aggregate || isQuark)) {
       sharePicker.sharerName = data.share_author_name
       sharePicker.isPreferredSharer = sharerFilterConfig.preferred.includes(data.share_author_name)
     }
@@ -2157,7 +2397,7 @@ async function autoResolveShareFolder(shareurl: string, runId: number) {
 watch(
   () => state.shareurl,
   (value) => {
-    if (!props.modelValue) return
+    if (!props.modelValue || state.aggregate) return
     const url = String(value || '').trim()
     if (!url) {
       autoFill.loading = false
@@ -2198,7 +2438,7 @@ watch(
 watch(
   () => [state.taskname, state.tmdb_id, state.tmdb_media_type, state.account_choice] as const,
   () => {
-    if (!props.modelValue) return
+    if (!props.modelValue || state.aggregate) return
     if (!String(state.shareurl || '').trim()) return
     if (saveAuto.timer) clearTimeout(saveAuto.timer)
     const runId = shareAuto.runId
@@ -2220,7 +2460,7 @@ watch(
       return
     }
     // 必须选择账号后才自动搜索
-    if (!state.account_choice) {
+    if (!state.aggregate && !state.account_choice) {
       taskSuggestions.items = []
       return
     }
@@ -2298,6 +2538,8 @@ function openSaveTemplate() {
 
 async function submitSaveTemplate() {
   if (!saveTemplateName.value.trim()) return ElMessage.warning('请输入模板名称')
+  const error = sizeError(state.addition.min_size)
+  if (error) return ElMessage.warning(error)
   const config: Record<string, any> = {}
   if (state.addition.search_filter) config.search_filter = state.addition.search_filter
   if (state.addition.search_exclude) config.search_exclude = state.addition.search_exclude
@@ -2343,7 +2585,7 @@ async function submitSaveTemplate() {
 </script>
 
 <template>
-  <el-drawer :model-value="modelValue" :size="isMobile ? '100%' : '620px'" :show-close="false" @close="closeDrawer">
+  <el-drawer :model-value="modelValue" :size="isMobile ? '100%' : '620px'" :show-close="false" :close-on-click-modal="!preparingSave" :close-on-press-escape="!preparingSave" @close="closeDrawer">
     <template #header>
       <div class="drawer-custom-title">{{ isEditing ? '编辑追剧任务' : '新增追剧任务' }}</div>
     </template>
@@ -2353,7 +2595,7 @@ async function submitSaveTemplate() {
       element-loading-background="rgba(0,0,0,0.55)"
       label-position="top"
       class="drawer-form"
-      :disabled="Boolean(submitting) || autoFill.loading"
+      :disabled="Boolean(submitting) || preparingSave || aggregateRunning || autoFill.loading"
     >
       <el-alert v-if="autoFill.loading" type="info" show-icon :closable="false" style="margin-bottom: 14px">
         <div style="font-size: 13px; line-height: 1.5">
@@ -2366,10 +2608,22 @@ async function submitSaveTemplate() {
           <span>基础信息</span>
           <el-switch v-model="state.enabled" active-text="启用" inactive-text="禁用" size="small" />
         </div>
-        <el-form-item label="使用账号">
-          <el-select v-model="state.account_choice" style="width: 100%" placeholder="请选择使用的账号">
+        <el-form-item label="聚合追剧">
+          <el-switch v-model="state.aggregate" :disabled="aggregateLocked || (!canSyncWrite && !legacyAggregate)" active-text="开启" inactive-text="关闭" @change="changeAggregateMode(Boolean($event))" />
+          <div v-if="state.aggregate" class="drawer-form__hint">
+            {{ aggregateLocked ? '任务执行中或等待重试，暂不能关闭聚合追剧。' : '同时搜索 115 和夸克。请先保存，再从追剧任务列表执行。' }}
+          </div>
+        </el-form-item>
+        <el-form-item :label="state.aggregate ? '115 账号' : '使用账号'">
+          <el-select v-model="state.account_choice" :disabled="aggregateLocked" style="width: 100%" placeholder="请选择使用的账号">
             <el-option v-if="unavailableSelectedAccount" :key="`unavailable-${state.account_choice}`" :label="unavailableSelectedAccountLabel" :value="state.account_choice" disabled />
-            <el-option v-for="item in activeAccounts" :key="item.id" :label="`${item.name}（${item.drive_type}）`" :value="item.name" />
+            <el-option v-for="item in mainAccounts" :key="item.id" :label="`${item.name}（${item.drive_type}）`" :value="item.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="state.aggregate" label="夸克账号">
+          <el-select v-model="state.quark_account_name" :disabled="aggregateLocked" style="width: 100%" placeholder="请选择夸克账号">
+            <el-option v-if="state.quark_account_name && !quarkAccounts.some((item) => item.name === state.quark_account_name)" :label="`${state.quark_account_name}（不可用）`" :value="state.quark_account_name" disabled />
+            <el-option v-for="item in quarkAccounts" :key="item.id" :label="item.name" :value="item.name" />
           </el-select>
         </el-form-item>
         <el-form-item label="任务名称">
@@ -2410,6 +2664,7 @@ async function submitSaveTemplate() {
                 class="task-suggestions__time"
               >{{ item.datetime }}</span>
               <div class="task-suggestions__row">
+                <el-tag v-if="state.aggregate" size="small" effect="plain">{{ detectDriveTypeByUrl(item.shareurl) === '115' ? '115' : '夸克' }}</el-tag>
                 <span
                   v-if="item.share_author_name"
                   class="task-suggestions__author"
@@ -2449,8 +2704,8 @@ async function submitSaveTemplate() {
             <el-button size="small" type="danger" plain :disabled="!state.tmdb_id" @click="clearTmdbLink">解除关联</el-button>
           </div>
         </el-form-item>
-        <el-form-item label="分享链接">
-          <el-input v-model="state.shareurl" placeholder="https://...">
+        <el-form-item :label="state.aggregate ? '分享链接（可留空）' : '分享链接'">
+          <el-input v-model="state.shareurl" :placeholder="state.aggregate ? '115 或夸克链接；留空时自动搜索' : 'https://...'">
             <template #append>
               <el-button :disabled="!state.shareurl" @click="openSharePicker()">选择文件夹</el-button>
             </template>
@@ -2485,16 +2740,22 @@ async function submitSaveTemplate() {
         </el-form-item>
         <el-form-item label="只看优选分享者">
           <el-switch v-model="state.addition.preferred_only" active-text="开启" inactive-text="关闭" />
-          <div class="drawer-form__hint">开启后搜索结果只显示优选分享者的内容</div>
+          <div class="drawer-form__hint">{{ state.aggregate ? '仅筛选夸克链接，不影响 115 结果。' : '开启后搜索结果只显示优选分享者的内容' }}</div>
         </el-form-item>
         <el-form-item label="显示屏蔽分享者">
           <el-switch v-model="state.addition.show_blocked" active-text="开启" inactive-text="关闭" />
-          <div class="drawer-form__hint">开启后搜索结果和自动换链候选中会包含被屏蔽分享者的内容</div>
+          <div class="drawer-form__hint">{{ state.aggregate ? '开启后搜索及执行可包含被屏蔽的夸克分享者；不影响 115。' : '开启后搜索结果和自动换链候选中会包含被屏蔽分享者的内容' }}</div>
         </el-form-item>
         <el-form-item label="自动换链">
-          <el-switch v-model="state.auto_update_shareurl" :disabled="!hasRenameRule" active-text="开启" inactive-text="关闭" />
-          <div class="drawer-form__hint">任务执行后如果当前进度小于最新进度会寻找拥有更高进度的链接替换转存</div>
-          <div v-if="!hasRenameRule" class="drawer-form__hint" style="color: var(--el-color-warning);">请先设置匹配表达式和替换表达式</div>
+          <template v-if="state.aggregate">
+            <el-switch v-model="state.aggregate_auto_update_shareurl" active-text="开启" inactive-text="关闭" />
+            <div class="drawer-form__hint">仅控制是否把采用的链接写回任务，不影响自动搜索和转存。</div>
+          </template>
+          <template v-else>
+            <el-switch v-model="state.auto_update_shareurl" :disabled="!hasRenameRule" active-text="开启" inactive-text="关闭" />
+            <div class="drawer-form__hint">任务执行后如果当前进度小于最新进度会寻找拥有更高进度的链接替换转存</div>
+            <div v-if="!hasRenameRule" class="drawer-form__hint" style="color: var(--el-color-warning);">请先设置匹配表达式和替换表达式</div>
+          </template>
         </el-form-item>
       </div>
 
@@ -2527,8 +2788,8 @@ async function submitSaveTemplate() {
           <div class="drawer-form__hint">只转存文件名包含关键词的文件，不包含的将被跳过</div>
         </el-form-item>
         <el-form-item label="最小文件大小">
-          <el-input v-model="state.addition.min_size" placeholder="可选，如：100MB" />
-          <div class="drawer-form__hint">低于此大小的文件不会被转存，支持 B/KB/MB/GB/TB</div>
+          <el-input v-model="state.addition.min_size" :placeholder="sizeExample" />
+          <div class="drawer-form__hint">{{ sizeHint }}预览按最大值筛选。</div>
         </el-form-item>
         <el-form-item label="文件时间过滤">
           <el-date-picker v-model="state.addition.file_min_date" type="date" value-format="YYYY-MM-DD" placeholder="可选，早于此日期的文件将被跳过" style="width: 100%" clearable :editable="false" />
@@ -2626,22 +2887,104 @@ async function submitSaveTemplate() {
 
       <div class="drawer-form__section">
         <div class="drawer-form__section-title">保存设置</div>
-        <el-form-item label="保存路径">
-          <el-input v-model="state.savepath" placeholder="/剧集/某电视剧">
+        <el-form-item :label="state.aggregate ? '115 保存路径' : '保存路径'">
+          <el-input v-model="state.savepath" :disabled="drivePathsLocked" placeholder="/剧集/某电视剧">
             <template #append>
-              <el-button style="margin-right: -4px" @click="openDrivePicker">选择</el-button>
+              <el-button :disabled="drivePathsLocked" style="margin-right: -4px" @click="openDrivePicker('main')">选择</el-button>
               <span style="margin: 0 -4px; color: var(--el-border-color)">|</span>
-              <el-button style="margin-left: -4px" @click="createSaveDir">新建</el-button>
+              <el-button :disabled="drivePathsLocked" style="margin-left: -4px" @click="createSaveDir('main')">新建</el-button>
             </template>
           </el-input>
           <div class="drawer-form__hint">选择目录后点击"新建"可提前创建目录，便于关联同步任务时直接使用</div>
+        </el-form-item>
+        <el-form-item v-if="state.aggregate" label="夸克保存路径">
+          <el-input v-model="state.quark_savepath" :disabled="drivePathsLocked" placeholder="/剧集/某电视剧">
+            <template #append>
+              <el-button :disabled="drivePathsLocked" style="margin-right: -4px" @click="openDrivePicker('quark')">选择</el-button>
+              <span style="margin: 0 -4px; color: var(--el-border-color)">|</span>
+              <el-button :disabled="drivePathsLocked" style="margin-left: -4px" @click="createSaveDir('quark')">新建</el-button>
+            </template>
+          </el-input>
         </el-form-item>
         <div class="drawer-form__switch-row">
           <el-switch v-model="state.ignore_extension" active-text="忽略后缀判重" inactive-text="严格判重" />
         </div>
       </div>
 
-      <div class="drawer-form__section">
+      <div v-if="state.aggregate" class="drawer-form__section">
+        <div class="drawer-form__section-title">聚合同步任务</div>
+        <div class="drawer-form__hint">下载 → 上传 → 入库依次执行，前一步成功才会开始下一步。</div>
+        <template v-if="legacyAggregate">
+          <div class="drawer-form__hint">此任务使用已有同步任务。保存其他设置不会更改这些阶段或它们的目录。</div>
+          <el-form-item v-for="(step, index) in aggregateStages" :key="step.label" :label="`${index + 1}. ${step.label}`">
+            <el-select v-model="state.aggregate_sync_uids[index]" :disabled="!canSyncWrite || aggregateLocked" placeholder="选择现有同步任务" filterable style="width: 100%">
+              <el-option v-if="state.aggregate_sync_uids[index] && !availableSyncTasks.some((item) => item.uid === state.aggregate_sync_uids[index])" :label="`${state.aggregate_sync_uids[index]}（不可用）`" :value="state.aggregate_sync_uids[index]" disabled />
+              <el-option
+                v-for="item in availableSyncTasks"
+                :key="item.uid"
+                :label="`${item.name}${item.enabled ? '' : '（已禁用）'}`"
+                :value="item.uid"
+                :disabled="!item.enabled || state.aggregate_sync_uids.some((uid, other) => other !== index && uid === item.uid)"
+              />
+            </el-select>
+            <div v-if="selectedAggregateTasks[index]" class="aggregate-path-preview">
+              {{ selectedAggregateTasks[index]?.source.path }} → {{ selectedAggregateTasks[index]?.target.path }}
+            </div>
+          </el-form-item>
+        </template>
+        <template v-else>
+          <div v-if="aggregateDefaultsLoading" class="drawer-form__hint">正在加载 OpenList 聚合默认设置…</div>
+          <div v-else-if="aggregateDefaultsError" class="drawer-form__hint">
+            {{ aggregateDefaultsError }}
+            <el-button size="small" text type="primary" @click="loadAggregateDefaults">重试</el-button>
+          </div>
+          <template v-if="aggregatePaths">
+            <div v-if="!canEditAggregatePlan" class="drawer-form__hint">{{ aggregateLocked ? '任务运行中或待续接，暂不能更改聚合计划。' : '缺少同步任务写入权限，聚合计划只读。' }}</div>
+            <el-alert v-if="aggregatePathMessage" type="warning" :closable="false" :title="aggregatePathMessage" />
+            <el-form-item v-for="(step, index) in aggregateStages" :key="step.label" :label="`${index + 1}. ${step.label}`">
+              <div class="aggregate-path-preview">{{ aggregatePaths.paths[step.source] || '未配置' }} → {{ aggregatePaths.paths[step.target] || '未配置' }}</div>
+              <el-switch
+                :model-value="editedAggregateStrategies[index].delete_source_after_success"
+                :disabled="!canEditAggregatePlan || (editedAggregateStrategies[index].one_way_delete_extras && !editedAggregateStrategies[index].delete_source_after_success)"
+                active-text="传输成功后删除源文件"
+                @change="updateAggregateStrategy(index, 'delete_source_after_success', Boolean($event))"
+              />
+            </el-form-item>
+            <div class="drawer-form__hint">删除源文件不可撤销，仅在复制成功且文件大小一致时执行。</div>
+            <el-button size="small" text type="primary" @click="aggregateAdvanced = !aggregateAdvanced">{{ aggregateAdvanced ? '收起高级设置' : '展开高级设置' }}</el-button>
+            <template v-if="aggregateAdvanced">
+              <el-form-item v-for="key in aggregatePathKeys" :key="key" :label="aggregatePathLabels[key]">
+                <OpenListPathInput
+                  :model-value="aggregateOverrides[key] ?? aggregatePaths.inherited[key]"
+                  :disabled="!canEditAggregatePlan"
+                  placeholder="OpenList 完整路径"
+                  @update:model-value="(path: string) => updateAggregateOverride(key, path)"
+                />
+                <el-button size="small" text :disabled="!canEditAggregatePlan || aggregateOverrides[key] === undefined" @click="updateAggregateOverride(key)">恢复默认</el-button>
+              </el-form-item>
+              <template v-for="(step, index) in aggregateStages" :key="step.label">
+                <el-divider content-position="left">{{ step.label }}策略</el-divider>
+                <el-form-item label="覆盖已存在文件">
+                  <el-switch :model-value="editedAggregateStrategies[index].overwrite" :disabled="!canEditAggregatePlan" @change="updateAggregateStrategy(index, 'overwrite', Boolean($event))" />
+                </el-form-item>
+                <el-form-item label="强制刷新目录">
+                  <el-switch :model-value="editedAggregateStrategies[index].force_refresh" :disabled="!canEditAggregatePlan" @change="updateAggregateStrategy(index, 'force_refresh', Boolean($event))" />
+                </el-form-item>
+                <el-form-item v-if="editedAggregateStrategies[index].one_way_delete_extras" label="删除目标端多余文件">
+                  <el-switch :model-value="true" :disabled="!canEditAggregatePlan" @change="updateAggregateStrategy(index, 'one_way_delete_extras', Boolean($event))" />
+                </el-form-item>
+                <el-form-item label="请求间隔（秒）">
+                  <el-input-number :model-value="editedAggregateStrategies[index].request_interval_seconds" :disabled="!canEditAggregatePlan" :min="0" :max="5" :step="0.1" @change="(value) => { if (typeof value === 'number') updateAggregateStrategy(index, 'request_interval_seconds', value) }" />
+                </el-form-item>
+                <el-form-item label="OpenList 复制批量大小">
+                  <el-input-number :model-value="editedAggregateStrategies[index].openlist_copy_batch_size" :disabled="!canEditAggregatePlan" :min="1" :max="5000" @change="(value) => { if (typeof value === 'number') updateAggregateStrategy(index, 'openlist_copy_batch_size', value) }" />
+                </el-form-item>
+              </template>
+            </template>
+          </template>
+        </template>
+      </div>
+      <div v-else class="drawer-form__section">
         <div class="drawer-form__section-title">关联同步任务</div>
         <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center">
           <el-tag
@@ -2651,7 +2994,7 @@ async function submitSaveTemplate() {
             :style="uid.startsWith('__pending_') ? { borderStyle: 'dashed', borderColor: 'var(--el-color-warning)', color: 'var(--el-color-warning)' } : {}"
             @close="removeSyncTaskUid(uid)"
           >{{ sortedSyncTasks.find((t) => t.uid === uid)?.name || uid }}{{ uid.startsWith('__pending_') ? '（待保存）' : '' }}</el-tag>
-          <el-button size="small" bg text :disabled="!canSyncWrite" @click="openCreateSyncTask">新建</el-button>
+          <el-button size="small" bg text :disabled="!canSyncWrite" @click="openCreateSyncTask()">新建</el-button>
         </div>
         <div class="drawer-form__hint">追剧任务执行成功后会触发已关联的同步任务执行。</div>
       </div>
@@ -2714,9 +3057,9 @@ async function submitSaveTemplate() {
 
     <template #footer>
       <div class="drawer-form__footer">
-        <el-button @click="closeDrawer">取消</el-button>
-        <el-button type="success" plain :disabled="submitting" @click="openSaveTemplate">保存为模板</el-button>
-        <el-button type="primary" :loading="submitting" @click="submit">保存</el-button>
+        <el-button :disabled="preparingSave" @click="closeDrawer">取消</el-button>
+        <el-button type="success" plain :disabled="submitting || preparingSave" @click="openSaveTemplate">保存为模板</el-button>
+        <el-button type="primary" :loading="submitting || preparingSave" :disabled="aggregateRunning" @click="submit">保存</el-button>
       </div>
     </template>
 
@@ -2778,7 +3121,7 @@ async function submitSaveTemplate() {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="drivePicker.visible" title="选择保存目录" :width="shareDialogWidth" :fullscreen="isMobile">
+    <el-dialog v-model="drivePicker.visible" :title="state.aggregate ? `选择${drivePicker.target === 'quark' ? '夸克' : ' 115 '}保存目录` : '选择保存目录'" :width="shareDialogWidth" :fullscreen="isMobile">
       <div class="drawer-form__section" style="margin-bottom: 12px">
         <div class="drawer-form__switch-row">
           <el-button :loading="drivePicker.loading" @click="refreshDrivePicker">刷新</el-button>
@@ -2881,12 +3224,12 @@ async function submitSaveTemplate() {
           <template #default="{ row }">
             <!-- Year mismatch wins over rename notes: the item is excluded regardless of naming result. -->
             <span v-if="row.filtered_by_year" style="color: var(--el-color-danger)">× 年份与目标年份不符</span>
+            <span v-else-if="row.skip_reason || row.file_name_saved" style="color: var(--el-color-danger)">× {{ row.skip_reason || '目标目录已存在' }}{{ row.file_name_saved ? `：${row.file_name_saved}` : '' }}</span>
             <span v-else-if="row.file_name_re" style="color: var(--el-color-success)">
               {{ row.file_name_re }}
               <span v-if="row.rename_note" style="color: var(--el-color-warning)">（{{ row.rename_note }}）</span>
             </span>
             <span v-else-if="row.rename_note" style="color: var(--el-color-warning)">! {{ row.rename_note }}</span>
-            <span v-else-if="row.file_name_saved" style="color: var(--el-color-danger)">× {{ row.file_name_saved }}</span>
             <span v-else-if="row.filtered_by_size" style="color: var(--el-color-danger)">× 大小小于阈值</span>
             <span v-else-if="row.filtered_by_keyword" style="color: var(--el-color-danger)">× 匹配过滤词</span>
             <span v-else-if="row.filtered_by_file_filter" style="color: var(--el-color-danger)">× 不包含筛选词</span>
@@ -2895,7 +3238,7 @@ async function submitSaveTemplate() {
             <span v-else-if="row.filtered_by_search" style="color: var(--el-color-danger)">× 不匹配筛选规则</span>
             <span v-else-if="row.dir && row.priority_match" style="color: var(--el-color-warning)">优先</span>
             <span v-else-if="row.dir"></span>
-            <span v-else style="color: var(--el-color-danger)">x</span>
+            <span v-else style="color: var(--el-color-warning)">未生成重命名结果</span>
           </template>
         </el-table-column>
         <el-table-column label="时间" width="150" sortable :sort-method="sortUpdatedAt">
@@ -2957,7 +3300,13 @@ async function submitSaveTemplate() {
           <el-switch v-model="createSyncDialog.overwrite" />
         </el-form-item>
         <el-form-item v-if="createSyncDialog.mode === 'one_way'" label="删除目标端多余文件">
-          <el-switch v-model="createSyncDialog.one_way_delete_extras" />
+          <el-switch v-model="createSyncDialog.one_way_delete_extras" :disabled="createSyncDialog.delete_source_after_success" />
+        </el-form-item>
+        <el-form-item v-if="createSyncDialog.mode === 'one_way'" label="传输成功后删除源文件">
+          <el-switch v-model="createSyncDialog.delete_source_after_success" :disabled="createSyncDialog.one_way_delete_extras" />
+          <div class="drawer-form__hint" style="width: 100%; line-height: 1.5">
+            仅在复制成功且目标文件与源文件大小一致时删除源文件，不可撤销。不能与删除目标端多余文件同时启用。
+          </div>
         </el-form-item>
         <el-form-item label="强制刷新（不使用缓存）">
           <el-switch v-model="createSyncDialog.force_refresh" />
@@ -3076,6 +3425,13 @@ async function submitSaveTemplate() {
   margin-top: 6px;
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+.aggregate-path-preview {
+  width: 100%;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 :deep(.el-form-item__label) {
   font-weight: 500;

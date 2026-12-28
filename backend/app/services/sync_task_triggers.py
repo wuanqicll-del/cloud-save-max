@@ -27,7 +27,7 @@ def trigger_linked_sync_tasks_async(task_uids: list[str], *, source: str) -> Non
 
 
 def should_trigger_linked_sync_for_drama_execution(execution: object | None) -> bool:
-    if execution is None:
+    if execution is None or getattr(execution, '_aggregate', False):
         return False
     if str(getattr(execution, "status", "") or "") != "success":
         return False
@@ -63,8 +63,12 @@ def _normalize_task_uids(values: list[str] | None) -> list[str]:
 def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
     try:
         with SessionLocal() as db:
-            links = db.execute(select(SyncTaskDramaLink.sync_task_uid).where(SyncTaskDramaLink.task_uid.in_(task_uids))).scalars().all()
-            sync_uids = _normalize_task_uids([str(x) for x in links if x])
+            links = db.execute(select(SyncTaskDramaLink.sync_task_uid, SyncTaskDramaLink.task_uid)
+                               .where(SyncTaskDramaLink.task_uid.in_(task_uids))).all()
+            owners: dict[str, list[str]] = {}
+            for sync_uid, drama_uid in links:
+                owners.setdefault(sync_uid, []).append(drama_uid)
+            sync_uids = list(owners)
             if not sync_uids:
                 return
 
@@ -104,7 +108,7 @@ def _run_linked_sync_tasks(task_uids: list[str], source: str) -> None:
                     if task is None:
                         skipped += 1
                         continue
-                    execution = SyncExecutor(tdb).run_sync_task(task)
+                    execution = SyncExecutor(tdb).run_sync_task(task, drama_uids=owners[task_uid])
                     success += 1
                 except Exception as e:
                     failed += 1
@@ -167,4 +171,3 @@ def _run_sync_tasks_by_uids(sync_uids: list[str], source: str) -> None:
                     logger.warning("同步任务执行失败 uid=%s name=%s err=%s", task_uid, task_name, str(e).strip() or type(e).__name__)
     except Exception as e:
         logger.exception("直接触发同步任务异常 sync_uids=%s source=%s err=%s", sync_uids, source, str(e).strip() or type(e).__name__)
-

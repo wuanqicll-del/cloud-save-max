@@ -28,27 +28,36 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
     if not isinstance(details, dict):
         return None, None, "TMDB 缓存缺失"
 
-    next_ep = details.get("next_episode_to_air") if isinstance(details.get("next_episode_to_air"), dict) else None
-    last_ep = details.get("last_episode_to_air") if isinstance(details.get("last_episode_to_air"), dict) else None
+    today = datetime.now(_SH_TZ).date()
+    latest = (0, 0)
 
-    picked = None
-    if isinstance(next_ep, dict):
-        ad = _parse_air_date(next_ep.get("air_date"))
-        if ad is not None and ad <= datetime.now().date():
-            picked = next_ep
-    if picked is None:
-        picked = last_ep if isinstance(last_ep, dict) else None
-    if not isinstance(picked, dict):
-        return None, None, "TMDB 缓存缺少 last/next episode"
+    def consider(item, parent=None, *, confirmed=False):
+        nonlocal latest
+        if not isinstance(item, dict):
+            return
+        # A date-only schedule cannot confirm today's release. TMDB's last episode can.
+        aired = _parse_air_date(item.get('air_date'))
+        if (aired and aired > today) or (not confirmed and (not aired or aired == today)):
+            return
+        try:
+            season = int(item.get('season_number', parent))
+            episode = int(item.get('episode_number'))
+        except (TypeError, ValueError):
+            return
+        if season > 0 and episode > 0:
+            latest = max(latest, (season, episode))
 
-    try:
-        season = int(picked.get("season_number") or 0)
-        episode = int(picked.get("episode_number") or 0)
-    except Exception:
-        return None, None, "TMDB last/next episode 数据异常"
-    if season <= 0 or episode <= 0:
-        return None, None, "TMDB last/next episode 数据缺失"
-    return season, episode, None
+    consider(details.get('last_episode_to_air'), confirmed=True)
+    consider(details.get('next_episode_to_air'))
+    seasons = details.get('seasons_full')
+    for season in seasons if isinstance(seasons, list) else ():
+        if not isinstance(season, dict) or not isinstance(season.get('episodes'), list):
+            continue
+        for episode in season['episodes']:
+            consider(episode, season.get('season_number'))
+    if not latest[0]:
+        return None, None, 'TMDB 暂无已确认播出的集数'
+    return latest[0], latest[1], None
 
 
 def resolve_saved_latest_episode_from_snapshot(

@@ -265,32 +265,28 @@ def run_drama_tasks() -> None:
                     if task is None:
                         break
                     executor = TaskExecutor(db)
-                    execution = executor.run_task(
+                    for execution in executor.iter_runs(
                         task,
                         account_manager=account_manager,
                         init_account_for_task=False,
                         defer_plugins=True,
                         keep_runtime_tree=True,
-                    )
-                    should_notify = False
-                    try:
-                        section, should_notify = build_task_section(task, execution)
-                        if should_notify and section:
-                            sections.append(section)
-                    except Exception:
-                        pass
-                    try:
-                        if should_trigger_linked_sync_for_drama_execution(execution):
-                            uid = str(getattr(task, "task_uid", "") or "").strip()
-                            if uid:
-                                success_task_uids.append(uid)
-                    except Exception:
-                        pass
-                    try:
-                        if getattr(execution, "status", None) == "success" and bool(getattr(execution, "_has_new_files", False)):
+                    ):
+                        try:
+                            section, should_notify = build_task_section(task, execution)
+                            if should_notify and section:
+                                sections.append(section)
+                        except Exception:
+                            pass
+                        try:
+                            if should_trigger_linked_sync_for_drama_execution(execution):
+                                uid = str(getattr(task, "task_uid", "") or "").strip()
+                                if uid:
+                                    success_task_uids.append(uid)
+                        except Exception:
+                            pass
+                        if execution.status == 'success' and getattr(execution, '_has_new_files', False):
                             plugin_candidates.append(execution)
-                    except Exception:
-                        pass
                     db.commit()
                     break
                 except OperationalError as exc:
@@ -314,7 +310,10 @@ def run_drama_tasks() -> None:
                 db.rollback()
     if success_task_uids:
         trigger_linked_sync_tasks_async(success_task_uids, source="scheduler.run_drama_tasks")
-    plugin_candidates_count = len(plugin_candidates)
+    run_drama_plugins(plugin_candidates)
+
+
+def run_drama_plugins(plugin_candidates):
     if not plugin_candidates:
         return
     try:
@@ -352,6 +351,8 @@ def run_drama_tasks() -> None:
         if not isinstance(base_task_cfg, dict):
             base_task_cfg = {}
         for execution in plugin_candidates:
+            if plugin_key == 'auto_unarchive' and getattr(execution, '_aggregate', False):
+                continue
             task_data = getattr(execution, "_runtime_task_data", None)
             adapter = getattr(execution, "_runtime_adapter", None)
             tree = getattr(execution, "_runtime_tree", None)

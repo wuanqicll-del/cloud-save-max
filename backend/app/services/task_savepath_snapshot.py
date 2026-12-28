@@ -176,7 +176,8 @@ def resolve_saved_latest_progress(
         addition_data = json.loads(addition_text) if addition_text else {}
     except Exception:
         addition_data = {}
-    if isinstance(addition_data, dict) and get_rename_mode(addition_data) == TMDB_MODE:
+    extra = json.loads(task.extra_json or '{}')
+    if extra.get('aggregate') or (isinstance(addition_data, dict) and get_rename_mode(addition_data) == TMDB_MODE):
         # TMDB 模式：读取同一份对照结果，保证进度集号一致
         from app.extensions.runtime.rename_engine import build_rename_engine
 
@@ -187,11 +188,12 @@ def resolve_saved_latest_progress(
                 "pattern": task_pattern,
                 "replace": task_replace,
                 "addition": addition_data,
+                "extra": extra,
                 "tmdb_id": int(getattr(task, "tmdb_id", 0) or 0),
                 "tmdb_media_type": str(getattr(task, "tmdb_media_type", "") or ""),
             },
         )
-        if getattr(getattr(mr, "plan", None), "fatal_reason", None):
+        if not extra.get('aggregate') and getattr(getattr(mr, "plan", None), "fatal_reason", None):
             mr = None
     elif task_pattern or task_replace:
         try:

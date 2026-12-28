@@ -22,6 +22,7 @@ from app.extensions.runtime.plugin_registry import PluginRegistry
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.services.drama_share_autoupdate import is_auto_update_task, resolve_drama_shareurl_update
+from app.services.drama_sizes import caught_up, task_sizes
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,54 @@ class ExecutionPayload:
     run_log: str | None
     adapter_snapshot: dict[str, Any]
     plugins_snapshot: list[dict[str, Any]]
+
+
+def update_file_min_date(db, task, snapshot_row, emit_line):
+    try:
+        import json as _json
+        _raw_addition = getattr(task, "addition_json", None)
+        addition = dict(_json.loads(_raw_addition) if _raw_addition else {})
+        _auto_upd = str(addition.get("auto_update_file_min_date") or "").strip()
+        if _auto_upd == "1" and snapshot_row is not None:
+            from app.services.task_savepath_snapshot import resolve_saved_latest_progress
+            from app.services.drama_update_progress import resolve_tmdb_latest_aired_episode
+            from app.services.tmdb_cache import get_tmdb_detail_cached
+            files = list(_json.loads(getattr(snapshot_row, "files_json", None) or "[]") or [])
+            if files:
+                saved_season, saved_episode, latest_name = resolve_saved_latest_progress(
+                    db,
+                    task_uid=str(getattr(task, "task_uid", "") or "").strip(),
+                    files=files,
+                )
+                if latest_name and saved_season is not None and saved_episode is not None:
+                    # 检查是否达到TMDB最新集数
+                    tmdb_id = int(getattr(task, "tmdb_id", 0) or 0)
+                    tmdb_media_type = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
+                    if tmdb_id > 0 and tmdb_media_type == "tv":
+                        configured, tmdb_detail, _u, _e, _r = get_tmdb_detail_cached(db, media_type="tv", tmdb_id=tmdb_id)
+                        if isinstance(tmdb_detail, dict):
+                            tmdb_latest_season, tmdb_latest_episode, _ = resolve_tmdb_latest_aired_episode(tmdb_detail)
+                            if tmdb_latest_season is not None and tmdb_latest_episode is not None:
+                                if (int(saved_season) or 0, int(saved_episode)) >= (int(tmdb_latest_season) or 1, int(tmdb_latest_episode)):
+                                    matched = [f for f in files if str(f.get("file_name") or "").strip() == str(latest_name).strip()]
+                                    if matched:
+                                        file_time = str(matched[0].get("updated_at") or "").strip()
+                                        if file_time:
+                                            try:
+                                                _ts = int(file_time)
+                                                if _ts > 1e12:
+                                                    _ts = _ts / 1000
+                                                _date_str = datetime.utcfromtimestamp(_ts).strftime("%Y-%m-%d")
+                                            except Exception:
+                                                _date_str = ""
+                                            if _date_str:
+                                                old_date = str(addition.get("file_min_date") or "").strip()
+                                                addition["file_min_date"] = _date_str
+                                                task.addition_json = _json.dumps(addition, ensure_ascii=False)
+                                                db.commit()
+                                                emit_line(f"自动更新文件时间过滤: {old_date or '(无)'} -> {_date_str}")
+    except Exception:
+        pass
 
 
 class TaskExecutor:
@@ -100,7 +149,48 @@ class TaskExecutor:
             pass
         return tree
 
-    def run_task(
+    def run_task(self, task: Task, **options) -> TaskExecution:
+        for execution in self.iter_runs(task, **options):
+            pass
+        return execution
+
+    def iter_runs(self, task: Task, *, log=None, persist_execution=True, account_manager=None,
+                  init_account_for_task=True, defer_plugins=False, keep_runtime_tree=False):
+        if not task.enabled:
+            raise bad_request('TASK_DISABLED', '任务已禁用')
+        log = log or ExecutionLog()
+        drama = task.task_type == 'drama' and not getattr(task, '_aggregate_batch', None)
+        extra = json.loads(task.extra_json or '{}') if drama else {}
+        if extra.get('aggregate'):
+            if not persist_execution or not task.id:
+                raise bad_request('AGGREGATE_SAVE_FIRST', '请先保存聚合任务再执行')
+            from app.extensions.runtime.aggregate_drama import iter_aggregate
+            yield from iter_aggregate(self, task, log, account_manager, defer_plugins, keep_runtime_tree)
+            return
+
+        steps = task_sizes(task) if drama else []
+        multi = persist_execution and len(steps) > 1
+        for index, size in enumerate(steps if multi else [None]):
+            if index:
+                log = ExecutionLog(emit_line=log.emit_line, emit_stage=log.emit_stage, emit_progress=log.emit_progress)
+                log.line('尚未确认追平，降低最小文件大小后重新执行')
+            result = self._run_once(task, log=log, persist_execution=persist_execution, account_manager=account_manager,
+                                    init_account_for_task=init_account_for_task, defer_plugins=defer_plugins,
+                                    keep_runtime_tree=keep_runtime_tree, min_size_override=size)
+            if not multi or result.status != 'success':
+                yield result
+                return
+            self.db.commit()
+            self.db.refresh(task)
+            done = not task.enabled or index + 1 == len(steps) or caught_up(self.db, task)
+            if done and extra.get('allow_once'):
+                task.enabled = False
+                self.db.flush()
+            yield result
+            if done:
+                return
+
+    def _run_once(
         self,
         task: Task,
         *,
@@ -113,11 +203,15 @@ class TaskExecutor:
         _auto_update_depth: int = 0,
         _tried_shareurls: set[str] | None = None,
         _fallback_candidates: list[dict] | None = None,
+        min_size_override: str | None = None,
     ) -> TaskExecution:
         if not task.enabled:
             raise bad_request('TASK_DISABLED', '任务已禁用')
 
         log = log or ExecutionLog()
+        batch = getattr(task, '_aggregate_batch', None)
+        if min_size_override is not None:
+            log.line(f'本轮最小文件大小：{min_size_override}')
         log.set_stage("start")
         log.section("程序开始")
         log.line(f"执行时间: {log.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -141,6 +235,8 @@ class TaskExecutor:
         if account_manager is None:
             account_manager = DatabaseAccountManager(self.db)
         task_data = self._task_to_dict(task)
+        if min_size_override is not None:
+            task_data['addition']['min_size'] = min_size_override
         try:
             from app.services.magic_regex import get_enabled_magic_regex_map
 
@@ -240,6 +336,7 @@ class TaskExecutor:
                 adapter_snapshot=json.dumps({}, ensure_ascii=False),
                 plugins_snapshot=json.dumps([], ensure_ascii=False),
             )
+            execution._tmdb_skips = log.tmdb_skips
             if not persist_execution:
                 execution.id = 0
                 return execution
@@ -257,7 +354,12 @@ class TaskExecutor:
             if task_data.get('task_type') == 'drama':
                 log.set_stage("execute_drama")
                 log.section("转存任务")
+                if batch:
+                    batch.prepare(task, adapter, task_data)
                 tree = self._execute_drama_task(adapter, task_data, log)
+                if batch:
+                    task_data.pop('_aggregate_batch', None)
+                    batch.collected(task, adapter, tree)
             else:
                 log.set_stage("execute_generic")
                 log.section("转存任务")
@@ -291,6 +393,8 @@ class TaskExecutor:
                         registry = PluginRegistry(self.db)
                         log.set_stage("load_plugins")
                         plugins = registry.load_active_plugins()
+                        if batch:
+                            plugins = [p for p in plugins if p['definition'].plugin_key != 'auto_unarchive']
                         log.set_stage("plugin_run")
                         log.section("插件执行")
                         if not plugins:
@@ -378,52 +482,7 @@ class TaskExecutor:
                             pass
                 except Exception:
                     snapshot_row = None
-                # 自动更新文件时间过滤
-                try:
-                    import json as _json
-                    _raw_addition = getattr(task, "addition_json", None)
-                    addition = dict(_json.loads(_raw_addition) if _raw_addition else {})
-                    _auto_upd = str(addition.get("auto_update_file_min_date") or "").strip()
-                    if _auto_upd == "1" and snapshot_row is not None:
-                        from app.services.task_savepath_snapshot import resolve_saved_latest_progress
-                        from app.services.drama_update_progress import resolve_tmdb_latest_aired_episode
-                        from app.services.tmdb_cache import get_tmdb_detail_cached
-                        files = list(_json.loads(getattr(snapshot_row, "files_json", None) or "[]") or [])
-                        if files:
-                            saved_season, saved_episode, latest_name = resolve_saved_latest_progress(
-                                self.db,
-                                task_uid=str(getattr(task, "task_uid", "") or "").strip(),
-                                files=files,
-                            )
-                            if latest_name and saved_season is not None and saved_episode is not None:
-                                # 检查是否达到TMDB最新集数
-                                tmdb_id = int(getattr(task, "tmdb_id", 0) or 0)
-                                tmdb_media_type = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
-                                if tmdb_id > 0 and tmdb_media_type == "tv":
-                                    configured, tmdb_detail, _u, _e, _r = get_tmdb_detail_cached(self.db, media_type="tv", tmdb_id=tmdb_id)
-                                    if isinstance(tmdb_detail, dict):
-                                        tmdb_latest_season, tmdb_latest_episode, _ = resolve_tmdb_latest_aired_episode(tmdb_detail)
-                                        if tmdb_latest_season is not None and tmdb_latest_episode is not None:
-                                            if (int(saved_season) or 0, int(saved_episode)) >= (int(tmdb_latest_season) or 1, int(tmdb_latest_episode)):
-                                                matched = [f for f in files if str(f.get("file_name") or "").strip() == str(latest_name).strip()]
-                                                if matched:
-                                                    file_time = str(matched[0].get("updated_at") or "").strip()
-                                                    if file_time:
-                                                        try:
-                                                            _ts = int(file_time)
-                                                            if _ts > 1e12:
-                                                                _ts = _ts / 1000
-                                                            _date_str = datetime.utcfromtimestamp(_ts).strftime("%Y-%m-%d")
-                                                        except Exception:
-                                                            _date_str = ""
-                                                        if _date_str:
-                                                            old_date = str(addition.get("file_min_date") or "").strip()
-                                                            addition["file_min_date"] = _date_str
-                                                            task.addition_json = _json.dumps(addition, ensure_ascii=False)
-                                                            self.db.commit()
-                                                            log.line(f"自动更新文件时间过滤: {old_date or '(无)'} -> {_date_str}")
-                except Exception:
-                    pass
+                update_file_min_date(self.db, task, snapshot_row, log.line)
             if str(task_data.get("task_type") or "") == "drama" and is_auto_update_task(self.db, task, respect_toggle=True):
                 log.set_stage("shareurl_autoupdate_after")
                 log.section("自动换链")
@@ -432,7 +491,8 @@ class TaskExecutor:
                 if _fallback_candidates is None:
                     _fallback_candidates = []
                 try:
-                    update_result = resolve_drama_shareurl_update(self.db, task, respect_toggle=True, tried_shareurls=_tried_shareurls, fallback_candidates=_fallback_candidates)
+                    update_result = resolve_drama_shareurl_update(self.db, task, respect_toggle=True, tried_shareurls=_tried_shareurls,
+                                                                fallback_candidates=_fallback_candidates, min_size_override=min_size_override)
                     autoupdate_db_changed = bool(update_result.get("db_changed"))
                     if bool(update_result.get("updated")):
                         season = update_result.get("season")
@@ -456,10 +516,14 @@ class TaskExecutor:
                     if bool(update_result.get("updated")) and _auto_update_depth < 5:
                         try:
                             self.db.commit()
-                            self.db.refresh(task)
+                            if not batch:
+                                self.db.refresh(task)
                             log.line("换链后立即再次执行任务")
-                            re_execution = self.run_task(
+                            re_execution = self._run_once(
                                 task,
+                                min_size_override=min_size_override,
+                                log=log if batch else ExecutionLog(tmdb_skips=log.tmdb_skips),
+                                **({'defer_plugins': defer_plugins, 'keep_runtime_tree': keep_runtime_tree} if batch or min_size_override else {}),
                                 persist_execution=persist_execution,
                                 account_manager=account_manager,
                                 init_account_for_task=False,
@@ -492,6 +556,7 @@ class TaskExecutor:
                 and task_id > 0
                 and str(task_data.get("task_type") or "") == "drama"
                 and allow_once
+                and min_size_override is None
                 and bool(getattr(task, "enabled", False))
             ):
                 task.enabled = False
@@ -537,15 +602,20 @@ class TaskExecutor:
                 try:
                     log.section("链接失效自动换链")
                     log.line(f"链接失效（阶段={stage}），尝试自动换链")
-                    update_result = resolve_drama_shareurl_update(self.db, task, respect_toggle=True, tried_shareurls=_tried_shareurls, fallback_candidates=_fallback_candidates)
+                    update_result = resolve_drama_shareurl_update(self.db, task, respect_toggle=True, tried_shareurls=_tried_shareurls,
+                                                                fallback_candidates=_fallback_candidates, min_size_override=min_size_override)
                     autoupdate_db_changed = bool(update_result.get("db_changed"))
                     if bool(update_result.get("updated")):
                         log.line(f"OK: 自动换链成功 new={str(update_result.get('new_shareurl') or '').strip()}")
                         self.db.commit()
-                        self.db.refresh(task)
+                        if not batch:
+                            self.db.refresh(task)
                         log.line("换链后立即再次执行任务")
-                        re_execution = self.run_task(
+                        re_execution = self._run_once(
                             task,
+                            min_size_override=min_size_override,
+                            log=log if batch else ExecutionLog(tmdb_skips=log.tmdb_skips),
+                            **({'defer_plugins': defer_plugins, 'keep_runtime_tree': keep_runtime_tree} if batch or min_size_override else {}),
                             persist_execution=persist_execution,
                             account_manager=account_manager,
                             init_account_for_task=False,
@@ -613,6 +683,7 @@ class TaskExecutor:
             adapter_snapshot=json.dumps(payload.adapter_snapshot, ensure_ascii=False),
             plugins_snapshot=json.dumps(payload.plugins_snapshot, ensure_ascii=False),
         )
+        execution._tmdb_skips = log.tmdb_skips
         if not persist_execution:
             execution.id = 0
             setattr(execution, "_has_new_files", bool(getattr(task, "_runtime_has_new_files", False)))

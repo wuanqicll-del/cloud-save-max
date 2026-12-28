@@ -7,10 +7,12 @@ import { fetchResourceSearchSources, patchResourceSearchSource } from '@/api/res
 import { fetchTMDBConfig, patchTMDBConfig } from '@/api/tmdb'
 import { fetchTaskTemplates, createTaskTemplate, updateTaskTemplate, deleteTaskTemplate } from '@/api/taskTemplates'
 import type { TaskTemplate } from '@/api/taskTemplates'
+import OpenListPathInput from '@/components/OpenListPathInput.vue'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
+import { sizeError, sizeExample, sizeHint } from '@/utils/dramaSizes'
 import type { MagicRegexRuleSetting } from '@/types/magicRegex'
-import type { OpenListConfig } from '@/types/openlist'
+import type { AggregateDefaults, OpenListConfig } from '@/types/openlist'
 import type { ResourceSearchSourceItem } from '@/types/resourceSearch'
 import type { TMDBConfig } from '@/types/tmdb'
 
@@ -52,7 +54,7 @@ const TEMPLATE_FIELDS = [
   { key: 'auto_update_file_min_date', label: '自动更新文件时间过滤', type: 'switch', hint: '追剧进度追上最新集数时自动更新文件时间过滤' },
   { key: 'filter_words', label: '关键词过滤', type: 'filter_words', hint: '转存时过滤掉文件名包含这些关键词的文件' },
   { key: 'file_filter', label: '关键词筛选', type: 'keyword', hint: '只转存文件名包含这些关键词的文件，用 | 分隔' },
-  { key: 'min_size', label: '最小文件大小', type: 'text', hint: '小于此大小的文件将被过滤，如：100MB' },
+  { key: 'min_size', label: '最小文件大小', type: 'text', hint: sizeHint },
 ]
 
 const resourceSearch = reactive({
@@ -81,12 +83,38 @@ const tmdb = reactive({
   apiKeyInput: '',
 })
 
+const AGGREGATE_DIRECTORY_FIELDS = [
+  { key: 'quark', label: '夸克目录头', placeholder: '例如：/夸克网盘' },
+  { key: 'drive115', label: '115 目录头', placeholder: '例如：/115网盘' },
+  { key: 'transit', label: '下载中转目录头', placeholder: '例如：/本地硬盘/下载' },
+  { key: 'library_source', label: '入库源目录头', placeholder: '留空时跟随 115 上传目标' },
+  { key: 'library_target', label: '入库目标目录头', placeholder: '例如：/媒体库' },
+] as const
+
+const AGGREGATE_DELETE_FIELDS = [
+  { key: 'delete_download', label: '下载至中转后删除源文件' },
+  { key: 'delete_upload', label: '从中转上传至 115 后删除源文件' },
+  { key: 'delete_library', label: '同步至媒体库后删除源文件' },
+] as const
+
+const aggregateDefaults = reactive<AggregateDefaults>({
+  quark: '',
+  drive115: '',
+  transit: '',
+  library_source: '',
+  library_target: '',
+  delete_download: false,
+  delete_upload: false,
+  delete_library: false,
+})
+
 const openlist = reactive({
   loading: false,
   saving: false,
   url: '',
   hasToken: false,
   tokenInput: '',
+  aggregateDefaultsLoaded: false,
 })
 
 const sharerFilter = reactive({
@@ -203,6 +231,8 @@ async function refreshTMDB() {
 function applyOpenListConfig(data: OpenListConfig) {
   openlist.url = String(data.url || '')
   openlist.hasToken = Boolean(data.has_token)
+  openlist.aggregateDefaultsLoaded = Boolean(data.aggregate_defaults)
+  if (data.aggregate_defaults) Object.assign(aggregateDefaults, data.aggregate_defaults)
 }
 
 async function refreshOpenList() {
@@ -219,11 +249,12 @@ async function saveOpenList() {
   if (!canWrite.value) return
   openlist.saving = true
   try {
-    const payload: any = {
+    const payload: Parameters<typeof patchOpenListConfig>[0] = {
       url: openlist.url ? String(openlist.url).trim() : null,
     }
     const token = String(openlist.tokenInput || '').trim()
     if (token) payload.token = token
+    if (openlist.aggregateDefaultsLoaded) payload.aggregate_defaults = { ...aggregateDefaults }
     const data = await patchOpenListConfig(payload)
     openlist.tokenInput = ''
     applyOpenListConfig(data)
@@ -602,6 +633,8 @@ function getKeywordModeLabel(key: string): string {
 
 async function submitTemplate() {
   if (!templates.form.name.trim()) return ElMessage.warning('请输入模板名称')
+  const error = sizeError(templates.form.config.min_size)
+  if (error) return ElMessage.warning(error)
   // 如果选择了内置规则，保存 key 而不是实际正则
   const configToSave = { ...templates.form.config }
   if (templates.magicRegex.selectedKey) {
@@ -927,7 +960,7 @@ onMounted(() => {
               <div>OpenList 配置</div>
               <div>
                 <el-button text :loading="openlist.loading" @click="refreshOpenList">刷新</el-button>
-                <el-button type="primary" :loading="openlist.saving" :disabled="!canWrite" @click="saveOpenList">保存</el-button>
+                <el-button type="primary" :loading="openlist.saving" :disabled="!canWrite || openlist.loading" @click="saveOpenList">保存</el-button>
               </div>
             </div>
           </template>
@@ -944,6 +977,22 @@ onMounted(() => {
                 :placeholder="openlist.hasToken ? '已配置（留空不修改）' : '请输入 OpenList Token'"
               />
             </el-form-item>
+            <template v-if="openlist.aggregateDefaultsLoaded">
+              <el-divider content-position="left">聚合同步默认设置</el-divider>
+              <div class="page__hint">仅用于新建聚合任务。夸克目录头后接夸克保存路径，其余目录头后接 115 保存路径。入库源留空时跟随 115 上传目标。</div>
+              <el-form-item v-for="field in AGGREGATE_DIRECTORY_FIELDS" :key="field.key" :label="field.label">
+                <OpenListPathInput v-model="aggregateDefaults[field.key]" :placeholder="field.placeholder" :disabled="!canWrite || openlist.loading" />
+              </el-form-item>
+              <el-alert
+                title="开启后，对应步骤确认复制成功时会删除源文件，请确认源端无需保留。三步可独立设置，默认关闭。"
+                type="warning"
+                :closable="false"
+                class="page__hint"
+              />
+              <el-form-item v-for="field in AGGREGATE_DELETE_FIELDS" :key="field.key" :label="field.label">
+                <el-switch v-model="aggregateDefaults[field.key]" :disabled="!canWrite" />
+              </el-form-item>
+            </template>
           </el-form>
         </el-card>
       </el-tab-pane>
@@ -1017,7 +1066,7 @@ onMounted(() => {
           </template>
           <!-- 文本类型 -->
           <template v-else>
-            <el-input v-model="templates.form.config[field.key]" :placeholder="field.key === 'min_size' ? '如：100MB' : ''" />
+            <el-input v-model="templates.form.config[field.key]" :placeholder="field.key === 'min_size' ? sizeExample : ''" />
           </template>
           <div v-if="field.hint" class="drawer-form__hint">{{ field.hint }}</div>
         </el-form-item>

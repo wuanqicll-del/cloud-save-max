@@ -1,12 +1,6 @@
 from __future__ import annotations
 
-"""TMDB 重命名：用 TMDB 最新一季的集表，把「第几期 + 上/中/下」对照成集号。
-
-约束：
-- 只处理调用方传入的文件名；调用方负责先应用用户自己的过滤规则。
-- 只按「期数 + 分段」匹配，不做集号、日期等猜测；对不上就跳过并写明原因。
-- 附加内容（纯享/加更/花絮等）保持原名继续转存，不参与对照。
-"""
+"""Match explicit TMDB issues first, otherwise align each filtered folder with official episodes."""
 
 import os
 import re
@@ -36,6 +30,7 @@ _SLOT_ORDER = ("上", "中", "下")
 _RE_SEASON_EPISODE = re.compile(r"\b[Ss](\d{1,2})[Ee]\d{1,4}\b")
 _RE_EPISODE = re.compile(r"第\s*(\d{1,4}|[零一二三四五六七八九十百两]{1,5})\s*[期週周]")
 _RE_EPISODE_BARE = re.compile(r"(?<![\d一二三四五六七八九十百两])(\d{1,3})\s*[期週周](?![\d])")
+_RE_SOURCE_PREFIX = re.compile(r"^(\d{1,3})\s*([上中下])?\s*[-.](?!\d+[-.])")
 _RE_PART_LABEL_PAREN = re.compile(r"[（(\[【]\s*([上中下])\s*[）)\]】]")
 _RE_PART_LABEL_AFTER = re.compile(r"[期週周][\s:：·、_\-—]?\s*[（(\[【]?\s*([上中下])\s*[）)\]】]?\s*(?:半部分|部分|段|篇|集)?")
 _RE_PART_INDEX = re.compile(r"(?:[Pp][Aa][Rr][Tt]|[Pp])[\s_\-.]*([123])(?!\d)|([①②③])")
@@ -97,7 +92,7 @@ def _cn_number(text: str) -> int | None:
     return total + current
 
 
-def parse_episode_slot(name: str) -> tuple[int | None, str | None]:
+def parse_episode_slot(name: str, *, source_prefix: bool = False) -> tuple[int | None, str | None]:
     """从文件名（或 TMDB 集名）里取出期数与非空分段标记。"""
     text = str(name or "")
     episode: int | None = None
@@ -107,6 +102,11 @@ def parse_episode_slot(name: str) -> tuple[int | None, str | None]:
     if episode is None:
         if match := _RE_EPISODE_BARE.search(text):
             episode = int(match.group(1))
+    if episode is None and source_prefix:
+        if match := _RE_SOURCE_PREFIX.match(os.path.splitext(text)[0]):
+            episode = int(match[1])
+            if match[2]:
+                return episode, match[2]
     if episode is None:
         return None, None
 
@@ -131,7 +131,7 @@ def is_non_feature(name: str) -> bool:
 
 
 def build_episode_table(episodes: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """把 TMDB 集列表转成「期|分段 -> 集号」对照表；未命名的占位集不参与。"""
+    """Build only the explicit issue table; never mix inferred and explicit offsets."""
     table: dict[str, int] = {}
     for episode in episodes or []:
         if not isinstance(episode, dict):
@@ -150,11 +150,42 @@ def build_episode_table(episodes: Iterable[dict[str, Any]]) -> dict[str, int]:
 class TmdbPlan:
     season: int = 1
     table: dict[str, int] = field(default_factory=dict)
+    ordered_numbers: frozenset[int] = frozenset()
     targets: dict[str, int] = field(default_factory=dict)
     passthrough: set[str] = field(default_factory=set)
     blocked: dict[str, str] = field(default_factory=dict)
     reasons: list[str] = field(default_factory=list)
     fatal_reason: str | None = None
+
+
+def _align_folder(plan: TmdbPlan, groups: dict[int, dict[str, list[str]]]) -> None:
+    """Only a contiguous prefix has a known offset. Quality variants share a slot."""
+    expected_issue = 1
+    number = 1
+    stop = None
+    for issue, slots in sorted(groups.items()):
+        if not stop:
+            if issue != expected_issue:
+                stop = f"缺少第{expected_issue}期，请检查目录或筛选条件"
+            elif _SLOT_SINGLE in slots and len(slots) > 1:
+                stop = f"第{issue}期同时有整期和分段，无法确定集号"
+            elif _SLOT_SINGLE not in slots and '上' not in slots:
+                stop = f"缺少第{issue}期上"
+        for part in (_SLOT_SINGLE, *_SLOT_ORDER):
+            if part not in slots:
+                continue
+            if not stop and number not in plan.ordered_numbers:
+                stop = f"TMDB 未收录 S{plan.season:02d}E{number:02d}"
+            for key in slots[part]:
+                if stop:
+                    plan.blocked[key] = f"{stop}，从此处停止推算"
+                else:
+                    plan.targets[key] = number
+            if not stop:
+                number += 1
+        if not stop and '上' in slots and '下' not in slots:
+            stop = f"缺少第{issue}期下"
+        expected_issue = issue + 1
 
 
 def build_plan(
@@ -165,10 +196,20 @@ def build_plan(
     names: Iterable[str],
 ) -> TmdbPlan:
     plan = TmdbPlan(season=int(season or 1))
-    plan.table = build_episode_table(episodes)
+    records = [e for e in episodes or [] if isinstance(e, dict)]
+    plan.table = build_episode_table(records)
     if not plan.table:
-        plan.fatal_reason = "TMDB 最新一季还没有可用的集信息（可能是新季未开播或集名未录入）"
+        plan.ordered_numbers = frozenset(
+            n for e in records if type(n := e.get('episode_number')) is int and n > 0
+        )
+        if not plan.ordered_numbers:
+            plan.fatal_reason = f"TMDB 第{plan.season}季没有可用的官方集号"
+    _map_sources(plan, names)
+    return plan
 
+
+def _map_sources(plan: TmdbPlan, names: Iterable[str]) -> None:
+    groups: dict[int, dict[str, list[str]]] = {}
     for raw in names:
         text = str(raw or "").strip()
         if not text:
@@ -180,9 +221,12 @@ def build_plan(
         if is_non_feature(text):
             plan.passthrough.add(key)
             continue
-        episode_no, slot = parse_episode_slot(text)
-        if episode_no is None:
-            plan.blocked[key] = "文件名里没有“第N期”，无法对照 TMDB"
+        episode_no, slot = parse_episode_slot(text, source_prefix=bool(plan.ordered_numbers))
+        if not episode_no:
+            plan.blocked[key] = "文件名中未识别到有效期数，无法对照 TMDB"
+            continue
+        if plan.ordered_numbers:
+            groups.setdefault(episode_no, {}).setdefault(slot or _SLOT_SINGLE, []).append(key)
             continue
         number = plan.table.get(f"{episode_no}|{slot or _SLOT_SINGLE}")
         if number is None:
@@ -190,9 +234,10 @@ def build_plan(
             continue
         plan.targets[key] = int(number)
 
+    if groups:
+        _align_folder(plan, groups)
     if plan.blocked and plan.fatal_reason is None:
-        plan.reasons.append(f"有 {len(plan.blocked)} 个文件在 TMDB 里找不到对应集，已跳过")
-    return plan
+        plan.reasons.append(f"有 {len(plan.blocked)} 个文件无法确定 TMDB 集号，已跳过")
 
 
 class TmdbMagicRename(MagicRename):
@@ -218,16 +263,32 @@ class TmdbMagicRename(MagicRename):
     def magic_regex_conv(self, pattern: str, replace: str) -> tuple[str, str]:
         return self._resolved_pattern, self._resolved_replace
 
-    def render_target(self, file_name: str, episode: int) -> str:
-        """按替换表达式出目标名：季集号取 TMDB，其余占位符按原文件名解析。"""
+    def for_folder(self, names: Iterable[str]) -> TmdbMagicRename:
+        if not self.plan.ordered_numbers:
+            return self
+        from app.services.drama_share_consecutive import standard_episode
+
+        aggregate = getattr(self, '_aggregate', False)
+        plan = TmdbPlan(season=self.season, ordered_numbers=self.plan.ordered_numbers)
+        _map_sources(plan, (name for name in names if not (aggregate and standard_episode(name))))
+        engine = TmdbMagicRename(taskname=self.taskname, plan=plan, template=self.template)
+        engine._aggregate = aggregate
+        return engine
+
+    def render_target(self, file_name: str, episode: int, *, season: int | None = None) -> str:
+        """Use the source season when known, otherwise the season of the TMDB plan."""
+        if season is None:
+            season = self.season
         text = str(file_name or "")
         ext = os.path.splitext(text)[1].lstrip(".").lower()
         rendered = self.template
         for key, value in (
             ("{TASKNAME}", self.taskname),
-            ("{SXX}", f"S{self.season:02d}"),
-            ("{S}", str(self.season)),
+            ("{SXX}", f"S{season:02d}"),
+            ("{S}", str(season)),
             ("{E0}", f"{int(episode):02d}"),
+            ("{E2}", f"{int(episode):02d}"),
+            ("{E3}", f"{int(episode):02d}"),
             ("{E}", str(int(episode))),
             ("{EXT}", ext),
         ):
@@ -282,7 +343,7 @@ class TmdbMagicRename(MagicRename):
 
 
 def load_latest_season(db: Any, tmdb_id: int, *, log: Callable[[str], None] | None = None) -> tuple[int, list[dict[str, Any]]]:
-    """取 TMDB 里集数最多的最新一季（跳过特辑季与空季）。"""
+    """Select the highest numbered nonempty season, excluding specials."""
     from app.services.tmdb_cache import get_tmdb_detail_cached
 
     configured, detail, _update_weekdays, _episode_weekdays, _row = get_tmdb_detail_cached(

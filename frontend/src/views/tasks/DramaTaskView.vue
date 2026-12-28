@@ -16,6 +16,7 @@ import {
   updateTaskSchedulerSetting,
 } from '@/api/tasks'
 import { deleteSyncTask, fetchSyncTasks } from '@/api/syncTasks'
+import AggregateResetButton from '@/components/tasks/AggregateResetButton.vue'
 import { fetchDriveAccounts, fetchPlugins } from '@/api/extensions'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
@@ -32,6 +33,8 @@ const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const loading = ref(false)
 const submitting = ref(false)
 const tasks = ref<TaskItem[]>([])
+const aggregateRuns = reactive(new Set<number>())
+const hasAggregateTasks = computed(() => tasks.value.some((task) => task.extra?.aggregate === true))
 const accounts = ref<DriveAccountItem[]>([])
 const plugins = ref<PluginItem[]>([])
 const syncTasks = ref<SyncTaskItem[]>([])
@@ -45,6 +48,7 @@ const syncTasksLoading = ref(false)
 
 const drawerVisible = ref(false)
 const currentTask = ref<TaskItem | null>(null)
+const drawerTask = computed(() => tasks.value.find((task) => task.id === currentTask.value?.id))
 
 const runLogDialog = reactive({
   visible: false,
@@ -83,6 +87,9 @@ const deleteDialog = reactive({
 const runLogPre = ref<HTMLElement | null>(null)
 let runLogController: AbortController | null = null
 let runAllController: AbortController | null = null
+let aggregateRefreshController: AbortController | null = null
+let aggregateRefreshTimer: number | undefined
+let lastAggregateRefresh = 0
 const runAllPreRefs = new Map<number, HTMLElement>()
 
 function setRunAllPreRef(taskId: number) {
@@ -189,6 +196,21 @@ function progressTooltip(task: TaskItem) {
   }
 }
 
+function aggregateProgressText(progress: NonNullable<TaskItem['aggregate_progress']>) {
+  const stage = { transfer: '转存', download: '下载', upload: '上传', library: '入库' }[progress.stage]
+  if (progress.queued) return `${stage}排队中`
+  const count = progress.total > 0 ? ` ${progress.done}/${progress.total}` : ''
+  const status = progress.status === 'failed' ? '失败，待重试' : progress.status === 'waiting' ? '等待重试' : '中'
+  return `${stage}${status}${count}`
+}
+
+function isAggregateRunning(task: TaskItem) {
+  return task.extra?.aggregate === true && (
+    task.aggregate_progress?.status === 'running' || aggregateRuns.has(task.id) ||
+    runAllDialog.items.some((item) => item.taskId === task.id && item.status === 'running')
+  )
+}
+
 const filteredTasks = computed(() =>
   tasks.value
     .filter((item) => item.task_type === 'drama')
@@ -218,6 +240,7 @@ const activePlugins = computed(() => {
 })
 
 async function loadData() {
+  aggregateRefreshController?.abort()
   loading.value = true
   try {
     const [taskData, pluginData, accountData, schedulerData, syncTaskData] = await Promise.all([
@@ -228,12 +251,31 @@ async function loadData() {
       fetchSyncTasks().catch(() => [] as SyncTaskItem[]),
     ])
     tasks.value = taskData
+    lastAggregateRefresh = Date.now()
     plugins.value = pluginData
     accounts.value = accountData
     scheduler.value = schedulerData
     syncTasks.value = syncTaskData || []
   } finally {
     loading.value = false
+  }
+}
+
+async function refreshAggregateProgress() {
+  if (!hasAggregateTasks.value || loading.value || aggregateRefreshController || document.hidden) return
+  const running = tasks.value.some(isAggregateRunning)
+  const now = Date.now()
+  if (!running && now - lastAggregateRefresh < 15000) return
+  lastAggregateRefresh = now
+  const controller = new AbortController()
+  aggregateRefreshController = controller
+  try {
+    const updated = await fetchTasks({ signal: controller.signal })
+    if (!controller.signal.aborted) tasks.value = updated
+  } catch {
+    // Keep the last snapshot until the next refresh succeeds.
+  } finally {
+    aggregateRefreshController = null
   }
 }
 
@@ -559,12 +601,18 @@ async function handleRunStream(opts: { title: string; url: string; body?: any; t
 }
 
 async function handleRun(row: TaskItem) {
-  await handleRunStream({
-    title: `执行日志：${row.taskname}`,
-    url: `/api/tasks/${row.id}/run/stream`,
-    taskId: Number(row.id) || 0,
-    reloadAfter: true,
-  })
+  if (isAggregateRunning(row)) return
+  if (row.extra?.aggregate === true) aggregateRuns.add(row.id)
+  try {
+    await handleRunStream({
+      title: `执行日志：${row.taskname}`,
+      url: `/api/tasks/${row.id}/run/stream`,
+      taskId: Number(row.id) || 0,
+      reloadAfter: true,
+    })
+  } finally {
+    aggregateRuns.delete(row.id)
+  }
 }
 
 function stopRunLogStream() {
@@ -675,7 +723,7 @@ async function confirmRunAll() {
   } catch {
     return
   }
-  const target = filteredTasks.value.filter((task) => task.enabled)
+  const target = filteredTasks.value.filter((task) => task.enabled && !isAggregateRunning(task))
   const runnable = target
 
   runAllDialog.items = runnable.map((task) => ({
@@ -893,10 +941,13 @@ async function handleSyncSingleSnapshot(row: any) {
 
 onMounted(() => {
   loadData()
+  aggregateRefreshTimer = window.setInterval(refreshAggregateProgress, 2500)
   window.addEventListener('resize', onResize, { passive: true })
 })
 
 onBeforeUnmount(() => {
+  window.clearInterval(aggregateRefreshTimer)
+  aggregateRefreshController?.abort()
   window.removeEventListener('resize', onResize)
 })
 </script>
@@ -974,6 +1025,7 @@ onBeforeUnmount(() => {
           <template #default="{ row }">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <span>{{ row.taskname }}</span>
+              <el-tag v-if="row.extra?.aggregate" size="small" effect="plain">聚合</el-tag>
             </div>
           </template>
         </el-table-column>
@@ -983,9 +1035,9 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
         <el-table-column prop="savepath" label="保存路径" min-width="200" />
-        <el-table-column label="更新进度" width="120">
+        <el-table-column label="更新进度" :width="hasAggregateTasks ? 178 : 120">
           <template #default="{ row }">
-            <span v-if="!(row.tmdb_id && row.tmdb_media_type === 'tv')">-</span>
+            <span v-if="!row.extra?.aggregate && !(row.tmdb_id && row.tmdb_media_type === 'tv')">-</span>
             <el-tooltip v-else effect="dark" placement="top">
               <template #content>
                 <div>
@@ -997,6 +1049,19 @@ onBeforeUnmount(() => {
               </template>
               <el-tag :type="progressTagType(row)" effect="plain">{{ progressTagText(row) }}</el-tag>
             </el-tooltip>
+            <div v-if="row.extra?.aggregate && row.aggregate_progress" class="aggregate-stage">
+              <el-tooltip :disabled="row.aggregate_progress.status === 'running' && !row.aggregate_progress.message">
+                <template #content>
+                  <div v-if="row.aggregate_progress.message">{{ row.aggregate_progress.message }}</div>
+                  <div v-if="row.aggregate_progress.status !== 'running'">重试会继续当前批次；重置后下次追剧将重新核对进度。</div>
+                </template>
+                <el-tag :type="row.aggregate_progress.status === 'failed' ? 'danger' : 'warning'" effect="plain" size="small">
+                  {{ aggregateProgressText(row.aggregate_progress) }}
+                </el-tag>
+              </el-tooltip>
+              <AggregateResetButton v-if="!isAggregateRunning(row)" :task-id="row.id" :name="row.taskname"
+                :version="row.aggregate_progress.reset_version" @refresh="loadData" />
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="完结" width="80">
@@ -1020,9 +1085,10 @@ onBeforeUnmount(() => {
                 text
                 bg
                 type="success"
+                :disabled="isAggregateRunning(row)"
                 @click="handleRun(row)"
               >
-                执行
+                {{ row.aggregate_progress?.reset_version ? '重试' : '执行' }}
               </el-button>
               <el-button v-if="canWrite" text bg :loading="syncTasksLoading" @click="openEditDrawer(row)">编辑</el-button>
               <el-button v-if="canWrite" text bg type="danger"  @click="openDeleteDialog(row)">删除</el-button>
@@ -1034,9 +1100,10 @@ onBeforeUnmount(() => {
                 text
                 bg
                 type="success"
+                :disabled="isAggregateRunning(row)"
                 @click="handleRun(row)"
               >
-                执行
+                {{ row.aggregate_progress?.reset_version ? '重试' : '执行' }}
               </el-button>
               <el-dropdown v-if="canWrite" trigger="click" @command="(cmd: string) => handleRowCommand(cmd, row)">
                 <el-button text bg >更多</el-button>
@@ -1056,6 +1123,7 @@ onBeforeUnmount(() => {
           <div class="task-card__header">
             <div class="task-card__title">
               <span>{{ row.taskname }}</span>
+              <el-tag v-if="row.extra?.aggregate" size="small" effect="plain" style="margin-left: 6px">聚合</el-tag>
             </div>
             <el-tag :type="row.enabled ? 'success' : 'info'">{{ row.enabled ? '启用' : '禁用' }}</el-tag>
           </div>
@@ -1087,6 +1155,17 @@ onBeforeUnmount(() => {
                 </el-button>
               </el-tooltip>
             </div>
+            <div v-if="row.extra?.aggregate && row.aggregate_progress" class="task-card__meta-row">
+              <span class="task-card__label">阶段</span>
+              <div>
+                <el-tag :type="row.aggregate_progress.status === 'failed' ? 'danger' : 'warning'" effect="plain" size="small">
+                  {{ aggregateProgressText(row.aggregate_progress) }}
+                </el-tag>
+                <div v-if="row.aggregate_progress.message" class="aggregate-stage">{{ row.aggregate_progress.message }}</div>
+                <AggregateResetButton v-if="!isAggregateRunning(row)" :task-id="row.id" :name="row.taskname"
+                  :version="row.aggregate_progress.reset_version" @refresh="loadData" />
+              </div>
+            </div>
             <div class="task-card__meta-row">
               <span class="task-card__label">完结</span>
               <span v-if="row.tmdb_media_type === 'tv' && row.tmdb_is_ended === true">完结</span>
@@ -1110,9 +1189,10 @@ onBeforeUnmount(() => {
                 text
                 bg
                 type="success"
+                :disabled="isAggregateRunning(row)"
                 @click="handleRun(row)"
               >
-                执行
+                {{ row.aggregate_progress?.reset_version ? '重试' : '执行' }}
               </el-button>
               <el-button v-if="canWrite" text bg :loading="syncTasksLoading" @click="openEditDrawer(row)">编辑</el-button>
               <el-button v-if="canWrite" text bg type="danger" @click="openDeleteDialog(row)">删除</el-button>
@@ -1129,6 +1209,8 @@ onBeforeUnmount(() => {
       :plugins="activePlugins"
       :sync-tasks="syncTasks"
       :submitting="submitting"
+      :aggregate-progress="drawerTask?.aggregate_progress ?? null"
+      :aggregate-running="drawerTask ? isAggregateRunning(drawerTask) : false"
       @save="submitTask"
       @sync-created="refreshSyncTasksIfNeeded"
     />
@@ -1313,6 +1395,11 @@ onBeforeUnmount(() => {
   display: flex;
   gap: 10px;
   align-items: baseline;
+}
+
+.aggregate-stage {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }
 
 .run-all-pre {

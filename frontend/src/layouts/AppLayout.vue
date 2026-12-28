@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ArrowRight, Bell, Film, HomeFilled, Menu, Setting, User } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -35,14 +35,7 @@ const isDark = computed({
   },
 })
 
-const buildTag = ref<string | null>(null)
-const buildSha = ref<string | null>(null)
-const versionText = computed(() => {
-  const tag = (buildTag.value || '').trim() || 'dev'
-  const sha = (buildSha.value || '').trim()
-  if (sha) return `${tag} (${sha.slice(0, 7)})`
-  return tag
-})
+const versionText = 'v26.12.28'
 
 function getInitialTheme(): 'light' | 'dark' {
   if (typeof window === 'undefined') return 'light'
@@ -90,11 +83,6 @@ async function handleLogout() {
   resetDynamicRoutes(routeNames)
   router.replace('/login')
 }
-
-onMounted(async () => {
-  buildTag.value = 'v26.11.11'
-  buildSha.value = '7ac2864'
-})
 
 watch(
   theme,
@@ -161,7 +149,7 @@ watch(
             <span class="app-aside-actions__label">版本</span>
             <a
               class="app-version app-version-link"
-              :title="`${buildTag || ''} ${buildSha || ''}`.trim()"
+              :title="versionText"
               href="https://github.com/wuanqicll-del/cloud-save-max"
               target="_blank"
               rel="noopener noreferrer"

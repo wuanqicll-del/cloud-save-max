@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.errors import bad_request, not_found
-from app.core.permissions import TASK_READ, TASK_RUN, TASK_WRITE
+from app.core.permissions import SYNC_WRITE, TASK_READ, TASK_RUN, TASK_WRITE
 from app.core.settings import settings
 from app.db.session import get_db
 from app.db.session import SessionLocal
@@ -260,6 +260,9 @@ def _task_out(
     tmdb_payload_map: dict[tuple[str, int], dict[str, object] | None] | None = None,
     snapshot_map: dict[str, TaskSavepathSnapshot] | None = None,
 ) -> TaskOut:
+    from app.services.aggregate_sync import public_progress
+    extra = json.loads(item.extra_json or '{}')
+    pending = extra.pop('_aggregate_pending', None)
     raw_executions = list(getattr(item, "executions", None) or [])
     raw_executions.sort(key=lambda x: x.started_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
 
@@ -308,9 +311,10 @@ def _task_out(
         tmdb_status=tmdb_status,
         tmdb_is_ended=tmdb_is_ended,
         drama_update_progress=drama_update_progress,
+        aggregate_progress=public_progress(db, pending),
         enabled=item.enabled,
         addition=json.loads(item.addition_json) if item.addition_json else {},
-        extra=json.loads(item.extra_json) if item.extra_json else {},
+        extra=extra,
         executions=[_execution_out(x) for x in raw_executions[:3]],
         created_at=item.created_at,
         updated_at=item.updated_at,
@@ -719,7 +723,7 @@ def post_sync_single_savepath_snapshot(
 
 @router.post('', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task = create_task(db, **payload.model_dump())
+    task = create_task(db, can_write_sync=SYNC_WRITE in current.permissions, **payload.model_dump())
     audit.write_audit_log(db, actor_user_id=current.user.id, action='task.create', target_type='task', target_id=str(task.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(task)
@@ -728,7 +732,7 @@ def post_task(request: Request, payload: TaskCreateIn, current: CurrentUser = De
 
 @router.patch('/{task_id:int}', response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
 def patch_task(request: Request, task_id: int, payload: TaskUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task = update_task(db, task_id, **payload.model_dump(exclude_unset=True))
+    task = update_task(db, task_id, can_write_sync=SYNC_WRITE in current.permissions, **payload.model_dump(exclude_unset=True))
     audit.write_audit_log(db, actor_user_id=current.user.id, action='task.update', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     db.refresh(task)
@@ -752,14 +756,13 @@ def delete_task_by_id(request: Request, task_id: int, current: CurrentUser = Dep
     return {'ok': True}
 
 
-@router.post('/{task_id:int}/run', response_model=TaskExecutionOut, dependencies=[Depends(require_permissions(TASK_RUN))])
-def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task = get_task(db, task_id)
-    execution = TaskExecutor(db).run_task(task)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.run', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=execution.status == 'success', detail=execution.message)
-    db.commit()
-    db.refresh(execution)
-    if str(getattr(task, "task_type", "") or "") == "drama":
+def _manual_runs(db, task, *, log=None):
+    source = 'api.tasks.run.stream' if log else 'api.tasks.run'
+    for execution in TaskExecutor(db).iter_runs(task, log=log):
+        db.commit()
+        db.refresh(execution)
+        if task.task_type != 'drama':
+            continue
         try:
             section, should_notify = build_task_section(task, execution)
             if should_notify:
@@ -767,7 +770,16 @@ def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends
         except Exception:
             pass
         if should_trigger_linked_sync_for_drama_execution(execution):
-            trigger_linked_sync_tasks_async([str(getattr(task, "task_uid", "") or "")], source="api.tasks.run")
+            trigger_linked_sync_tasks_async([str(task.task_uid or '')], source=source)
+    return execution
+
+
+@router.post('/{task_id:int}/run', response_model=TaskExecutionOut, dependencies=[Depends(require_permissions(TASK_RUN))])
+def post_run_task(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = get_task(db, task_id)
+    execution = _manual_runs(db, task)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='task.run', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=execution.status == 'success', detail=execution.message)
+    db.commit()
     return _execution_out(execution)
 
 
@@ -806,27 +818,7 @@ def post_run_task_stream(request: Request, task_id: int, current: CurrentUser = 
             log = ExecutionLog(emit_line=emit_line, emit_stage=emit_stage)
             try:
                 wtask = get_task(wdb, task_id)
-                execution = TaskExecutor(wdb).run_task(wtask, log=log)
-                wdb.commit()
-                wdb.refresh(execution)
-                if str(getattr(wtask, "task_type", "") or "") == "drama":
-                    try:
-                        section, should_notify = build_task_section(wtask, execution)
-                        if should_notify:
-                            send_runtime(wdb, DRAMA_NOTIFY_TITLE, section)
-                    except Exception:
-                        pass
-                    tree_sum = str(getattr(execution, "tree_summary", "") or "")
-                    if should_trigger_linked_sync_for_drama_execution(execution):
-                        uid = str(getattr(wtask, "task_uid", "") or "").strip()
-                        trigger_linked_sync_tasks_async([uid], source="api.tasks.run.stream")
-                    else:
-                        logger.warning(
-                            "追剧同步判定为 False，不触发同步任务 execution.status=%s tree_summary=%s run_log 前100=%s",
-                            str(getattr(execution, "status", "") or ""),
-                            tree_sum[:100],
-                            str(getattr(execution, "run_log", "") or "")[:100],
-                        )
+                execution = _manual_runs(wdb, wtask, log=log)
                 q.put(
                     (
                         "done",
@@ -1129,7 +1121,13 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     dir_filename_list: list[str] = []
     if savepath:
         dest_adapter = None
-        account_row = _get_active_account(db, account_name) if account_name else None
+        # A Quark share is read through Quark but checked against the primary 115 library.
+        dest_account = account_name
+        if payload.aggregate and drive_type == 'quark' and payload.primary_account_name:
+            dest_account = payload.primary_account_name
+        account_row = _get_active_account(db, dest_account) if dest_account else None
+        if dest_account != account_name and (not account_row or account_row.drive_type != '115'):
+            raise not_found('DRIVE_ACCOUNT_NOT_FOUND', '115 主账号不存在或不可用')
         if account_row is not None:
             cfg = AdapterRegistry.parse_config_json(account_row.drive_type, account_row.config_json, account_row.cookie)
             cookie = AdapterRegistry.serialize_config(account_row.drive_type, cfg)
@@ -1174,9 +1172,12 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 if name:
                     dir_filename_list.append(name)
 
-    from app.extensions.runtime.rename_engine import build_rename_engine
+    from app.extensions.runtime.rename_engine import build_rename_engine, transfer_name
 
+    from app.services.drama_share_autoupdate import _extract_episode_from_file
+    from app.services.drama_share_consecutive import standard_episode
     preview_task_data = {
+        'extra': {'aggregate': payload.aggregate},
         "taskname": taskname,
         "pattern": pattern,
         "replace": replace,
@@ -1308,7 +1309,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
             continue
 
         search_re = compiled_search
-        matched = (not search_re) or bool(search_re.search(file_name))
+        matched = (not search_re) or bool(search_re.search(file_name)) or (payload.aggregate and bool(standard_episode(file_name)))
         if matched:
             item["_matched"] = True
         else:
@@ -1319,9 +1320,9 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     # 最小文件大小过滤标记
     min_size_str = str(payload.min_size or "").strip()
     if min_size_str:
-        from app.extensions.runtime.drama_executor import _parse_size
-        min_bytes = _parse_size(min_size_str)
-        if min_bytes is not None and min_bytes > 0:
+        from app.services.drama_sizes import min_size_bytes
+        min_bytes = min_size_bytes(min_size_str)
+        if min_bytes > 0:
             for f in preview_list:
                 if f.get("dir"):
                     continue
@@ -1404,34 +1405,53 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     if rename_names:
         mr = build_rename_engine(db, task_data=preview_task_data, names=rename_names)
         pattern, replace = mr.magic_regex_conv(pattern, replace)
-        fatal_reason = getattr(getattr(mr, "plan", None), "fatal_reason", None)
-        if fatal_reason:
-            for f in preview_list:
-                if not f.get("dir") and f.get("_matched"):
-                    f["rename_note"] = str(fatal_reason)
-
+    plan = getattr(mr, 'plan', None)
+    saved_episodes = {}
+    if rename_names:
+        for saved_name in dir_filename_list:
+            season, episode = _extract_episode_from_file(saved_name, mr=mr)
+            if season is not None and episode is not None:
+                saved_episodes[(season, episode)] = saved_name
     for f in preview_list:
         if f.get("dir") or not f.get("_matched"):
             continue
         if f.get("filtered_by_size") or f.get("filtered_by_keyword") or f.get("filtered_by_file_filter") or f.get("filtered_by_file_date"):
             continue
-        if f.get("rename_note"):
-            continue
         name = str(f.get("file_name") or "")
-        file_name_re = mr.sub(pattern, replace, name)
+        numbered = payload.aggregate and standard_episode(name)
+        if plan and plan.fatal_reason and not numbered:
+            f['skip_reason'] = plan.fatal_reason
+            continue
+        file_name_re = transfer_name(mr, pattern, replace, name)
         if not file_name_re:
             reason = getattr(mr, "blocked_reason", lambda _n: None)(name)
-            f["rename_note"] = reason or "无法对照 TMDB 集号"
+            f['skip_reason'] = reason or ('无法对照 TMDB 集号' if plan else '重命名结果为空')
             continue
-        if file_name_re != name:
-            saved = mr.is_exists(file_name_re, dir_filename_list, ignore_ext) if dir_filename_list else None
-            if saved:
-                f["file_name_saved"] = saved
-                continue
-            f["file_name_re"] = file_name_re
-        elif getattr(mr, "plan", None) is not None:
-            # TMDB 模式下未改名的（附加内容等）标注一下，规则模式保持原样
-            f["rename_note"] = "附加内容，保持原名"
+        saved = name if name in dir_filename_list else None
+        if not saved and dir_filename_list:
+            saved = mr.is_exists(file_name_re, dir_filename_list, ignore_ext)
+            if saved and ignore_ext:
+                saved = next((n for n in dir_filename_list if os.path.splitext(n)[0] == saved), saved)
+        if saved:
+            f['file_name_saved'] = saved
+            f['skip_reason'] = '目标目录已存在同名文件'
+            continue
+        if saved_episodes:
+            saved = saved_episodes.get(_extract_episode_from_file(name, mr=mr))
+            if not saved and payload.aggregate:
+                saved = saved_episodes.get(standard_episode(file_name_re))
+        if saved:
+            f['file_name_saved'] = saved
+            f['skip_reason'] = '目标目录已存在同集文件'
+            continue
+        f['file_name_re'] = file_name_re
+        if file_name_re == name:
+            if plan and not numbered:
+                f['rename_note'] = '附加内容，保持原名'
+            elif compiled_search and not compiled_search.search(name):
+                f['rename_note'] = '原名已有季集号，未匹配改名规则，保留原名'
+            else:
+                f['rename_note'] = '无需改名' if replace else '未设置替换表达式，保留原名'
 
     # 过滤完成后再判断重命名冲突，避免已被关键词/文件规则排除的文件参与冲突。
     best: dict[str, tuple[tuple[float, float], int]] = {}
@@ -1442,6 +1462,8 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         if not target:
             continue
         key = os.path.splitext(target)[0] if ignore_ext else target
+        if payload.aggregate and (key_ep := standard_episode(target)):
+            key = str(key_ep)
         sz = _pick_size(f)
         ts = _to_ts(f.get("updated_at"))
         score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
@@ -1454,8 +1476,9 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
             if idx in keep_idx or f.get("file_name_saved") or f.get("dir"):
                 continue
             if f.get("file_name_re"):
-                f["file_name_saved"] = "重命名冲突（保留最大）"
+                f['skip_reason'] = '重命名冲突（保留最大）'
                 f["file_name_re"] = None
+                f['rename_note'] = None
 
     items: list[SharePreviewItemOut] = []
     for it in preview_list:
@@ -1472,6 +1495,8 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 file_name=str(it["file_name"]),
                 file_name_re=it.get("file_name_re"),
                 file_name_saved=it.get("file_name_saved"),
+                skip_reason=it.get('skip_reason'),
+                rename_note=it.get('rename_note'),
                 filtered_by_size=bool(it.get("filtered_by_size")) if it.get("filtered_by_size") else None,
                 filtered_by_keyword=bool(it.get("filtered_by_keyword")) if it.get("filtered_by_keyword") else None,
                 filtered_by_file_filter=bool(it.get("filtered_by_file_filter")) if it.get("filtered_by_file_filter") else None,

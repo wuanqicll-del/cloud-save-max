@@ -8,11 +8,11 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session, defer, lazyload
 
 from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
-from app.core.errors import ApiError
+from app.core.errors import ApiError, bad_request, not_found
 from app.core.permissions import SYNC_READ, SYNC_RUN, SYNC_WRITE
 from app.db.session import SessionLocal, get_db
 from app.extensions.runtime.execution_log import ExecutionLog
@@ -20,10 +20,13 @@ from app.extensions.runtime.sync_executor import SyncExecutor
 from app.models.sync_execution import SyncExecution
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
+from app.models.task import Task
 from app.schemas.sync_execution_files import SyncExecutionFileOut
 from app.schemas.sync_task import SyncCancelIn, SyncExecutionOut, SyncRunIn, SyncTaskCreateIn, SyncTaskOut, SyncTaskUpdateIn
 from app.schemas.path_browse import PathBrowseIn, PathBrowseItemOut, PathBrowseOut, PathBrowsePathOut
 from app.services import audit
+from app.services import aggregate_sync
+from app.services.aggregate_plan import aggregate_roles
 from app.services.sync_tasks import (
     browse_local_dir,
     create_sync_task,
@@ -31,7 +34,6 @@ from app.services.sync_tasks import (
     get_sync_task,
     list_sync_execution_files,
     list_sync_executions,
-    list_sync_tasks,
     update_sync_task,
 )
 
@@ -40,7 +42,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _task_out(item: SyncTask, *, drama_task_uids: list[str] | None = None) -> SyncTaskOut:
+def _task_out(item: SyncTask, *, drama_task_uids: list[str] | None = None, roles=None, latest=None) -> SyncTaskOut:
     strategy = {}
     if item.strategy_json:
         try:
@@ -66,13 +68,15 @@ def _task_out(item: SyncTask, *, drama_task_uids: list[str] | None = None) -> Sy
         mode=item.mode,
         strategy=strategy,
         drama_task_uids=list(drama_task_uids or []),
+        aggregate_roles=roles or [],
+        latest_execution=_execution_out(latest, include_log=False) if latest else None,
         addition=addition,
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
 
 
-def _execution_out(item: SyncExecution) -> SyncExecutionOut:
+def _execution_out(item: SyncExecution, *, include_log=True) -> SyncExecutionOut:
     stats: dict[str, Any] = {}
     if item.stats_json:
         try:
@@ -88,7 +92,7 @@ def _execution_out(item: SyncExecution) -> SyncExecutionOut:
         started_at=item.started_at,
         finished_at=item.finished_at,
         stage=item.stage,
-        run_log=item.run_log,
+        run_log=item.run_log if include_log else None,
         stats=stats,
         message=item.message,
         cancel_requested_at=getattr(item, "cancel_requested_at", None),
@@ -148,14 +152,91 @@ def post_cancel_sync_execution(
 
 @router.get("", response_model=list[SyncTaskOut], dependencies=[Depends(require_permissions(SYNC_READ))])
 def get_sync_tasks(current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = list_sync_tasks(db)
+    rows = db.scalars(select(SyncTask).options(lazyload('*')).order_by(SyncTask.id.desc())).all()
     uids = [str(t.uid) for t in rows if getattr(t, "uid", None)]
     mapping: dict[str, list[str]] = {}
     if uids:
         links = db.execute(select(SyncTaskDramaLink).where(SyncTaskDramaLink.sync_task_uid.in_(uids))).scalars().all()
         for it in links:
             mapping.setdefault(str(it.sync_task_uid), []).append(str(it.task_uid))
-    return [_task_out(t, drama_task_uids=mapping.get(str(t.uid), [])) for t in rows]
+    roles = aggregate_roles(db)
+    latest_ids = select(func.max(SyncExecution.id)).group_by(SyncExecution.sync_task_id)
+    latest = {row.sync_task_id: row for row in db.scalars(select(SyncExecution).where(
+        SyncExecution.id.in_(latest_ids)).options(lazyload('*'), defer(SyncExecution.run_log)))}
+    return [_task_out(t, drama_task_uids=mapping.get(t.uid), roles=roles.get(t.uid), latest=latest.get(t.id)) for t in rows]
+
+
+def _aggregate_owner(db, task_id):
+    task = db.get(Task, task_id)
+    extra = json.loads(task.extra_json or '{}') if task else {}
+    if not extra.get('aggregate'):
+        raise not_found('AGGREGATE_NOT_FOUND', '聚合任务不存在')
+    if (extra.get('_aggregate_pending') or {}).get('status') == 'running':
+        raise bad_request('AGGREGATE_BUSY', '聚合任务正在执行')
+    return task, extra
+
+
+@router.patch('/aggregate/{task_id:int}', dependencies=[Depends(require_permissions(SYNC_WRITE))])
+def set_aggregate_enabled(task_id: int, enabled: bool, db: Session = Depends(get_db)):
+    task, extra = _aggregate_owner(db, task_id)
+    if enabled:
+        extra.pop('aggregate_sync_paused', None)
+    else:
+        extra['aggregate_sync_paused'] = True
+    changed = db.execute(update(Task).where(Task.id == task_id, Task.extra_json == task.extra_json)
+                         .values(extra_json=json.dumps(extra, ensure_ascii=False))).rowcount
+    if not changed:
+        raise bad_request('AGGREGATE_BUSY', '聚合状态已变化，请刷新')
+    db.commit()
+    return {'ok': True}
+
+
+@router.post('/aggregate/{task_id:int}/reset', dependencies=[Depends(require_permissions(SYNC_WRITE))])
+def reset_aggregate_progress(task_id: int, version: str, request: Request,
+                             current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    task, _ = _aggregate_owner(db, task_id)
+    aggregate_sync.reset_pending(db, task, version)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='aggregate.reset', target_type='task',
+                          target_id=str(task_id), ip=request.client.host if request.client else None,
+                          user_agent=request.headers.get('user-agent'))
+    db.commit()
+    return {'ok': True}
+
+
+@router.post('/aggregate/{task_id:int}/cancel-queue', dependencies=[Depends(require_permissions(SYNC_RUN))])
+def cancel_aggregate_queue(task_id: int, version: str, request: Request,
+                           current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = db.get(Task, task_id)
+    if not task or not aggregate_sync.leave_queue(db, task, version, cancel=True):
+        raise bad_request('AGGREGATE_CHANGED', '本次排队已结束或批次已变化，请刷新后确认')
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='aggregate.cancel_queue', target_type='task',
+                          target_id=str(task_id), ip=request.client.host if request.client else None,
+                          user_agent=request.headers.get('user-agent'))
+    db.commit()
+    return {'ok': True}
+
+
+@router.post('/aggregate/{task_id:int}/run', dependencies=[Depends(require_permissions(SYNC_RUN))])
+def run_aggregate_sync(task_id: int, version: str, db: Session = Depends(get_db)):
+    task, extra = _aggregate_owner(db, task_id)
+    pending = extra.get('_aggregate_pending') or {}
+    if not version or aggregate_sync.reset_version(pending) != version:
+        raise bad_request('AGGREGATE_CHANGED', '没有可重试的当前批次，请刷新或从追剧任务发起')
+    if pending.get('stage') == 'transfer':
+        raise bad_request('AGGREGATE_TRANSFER', '请先从追剧任务核对转存结果')
+    if pending.get('sync_only') or (pending.get('stage') != 'library' and not pending.get('files')):
+        raise bad_request('AGGREGATE_MANIFEST', '缺少转存清单，请重置进度后重新执行追剧')
+    uids = extra.get('aggregate_sync_uids') or []
+    ids = db.scalars(select(SyncTask.id).where(SyncTask.uid.in_(uids), SyncTask.enabled.is_(True))).all()
+    if len(ids) != 3:
+        raise bad_request('AGGREGATE_MISSING', '请先检查并启用三个同步阶段')
+    if db.scalar(select(SyncExecution.id).where(SyncExecution.sync_task_id.in_(ids), SyncExecution.status == 'running')):
+        raise bad_request('AGGREGATE_BUSY', '关联同步正在执行，请稍后重试')
+    state = aggregate_sync.claim(db, task, queued=True)
+    if not state:
+        raise bad_request('AGGREGATE_BUSY', '任务已停用或正在执行，请刷新')
+    aggregate_sync.submit(task_id, state['attempt_id'])
+    return {'ok': True}
 
 
 @router.post("", response_model=SyncTaskOut, dependencies=[Depends(require_permissions(SYNC_WRITE))])

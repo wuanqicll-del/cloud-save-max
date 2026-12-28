@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.task_template import TaskTemplate
+from app.services.drama_sizes import size_steps
 
 router = APIRouter()
 
@@ -55,6 +56,7 @@ def list_templates(db: Session = Depends(get_db)):
 
 @router.post("", response_model=TemplateOut)
 def create_template(payload: TemplateIn, db: Session = Depends(get_db)):
+    size_steps(payload.config.get('min_size'))
     row = TaskTemplate(
         name=payload.name,
         config_json=json.dumps(payload.config, ensure_ascii=False),
@@ -73,6 +75,7 @@ def update_template(template_id: int, payload: TemplateUpdateIn, db: Session = D
     if payload.name is not None:
         row.name = payload.name
     if payload.config is not None:
+        size_steps(payload.config.get('min_size'))
         row.config_json = json.dumps(payload.config, ensure_ascii=False)
     db.commit()
     db.refresh(row)

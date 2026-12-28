@@ -1,6 +1,10 @@
 export type TaskExtraConfig = Record<string, any> & {
   auto_update_shareurl?: boolean | null
   auto_update_115_shareurl?: boolean | null
+  aggregate?: boolean
+  quark_account_name?: string
+  quark_savepath?: string
+  aggregate_sync_uids?: string[]
 }
 
 export type TaskExecutionItem = {
@@ -43,6 +47,15 @@ export type TaskItem = {
     snapshot_captured_at?: string | null
     reason?: string | null
   } | null
+  aggregate_progress?: {
+    stage: 'transfer' | 'download' | 'upload' | 'library'
+    status: 'running' | 'failed' | 'waiting'
+    queued?: boolean
+    done: number
+    total: number
+    message?: string
+    reset_version?: string | null
+  } | null
   enabled: boolean
   addition: Record<string, any>
   extra: TaskExtraConfig
@@ -76,6 +89,7 @@ export type SharePreviewItem = {
   file_name?: string | null
   file_name_re?: string | null
   file_name_saved?: string | null
+  skip_reason?: string | null
   filtered_by_size?: boolean | null
   filtered_by_keyword?: boolean | null
   filtered_by_year?: boolean | null

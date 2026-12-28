@@ -29,9 +29,13 @@ from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_file_snapshot import SyncFileSnapshot
 from app.models.sync_task import SyncTask
+from app.models.sync_task_drama_link import SyncTaskDramaLink
 from app.models.sync_task_lock import SyncTaskLock
+from app.services.aggregate_plan import aggregate_roles
 from app.services.notifications.sync_notify import send_sync_execution_notification
 from app.services.openlist_client_factory import get_openlist_client
+from app.services.sync_source_cleanup import CleanupQueue
+from app.services.sync_tasks import validate_source_cleanup
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +64,7 @@ class Strategy:
     concurrency: int
     request_interval_seconds: float
     openlist_copy_batch_size: int
+    delete_source_after_success: bool = False
 
 
 class SyncCancelled(Exception):
@@ -79,11 +84,11 @@ class _CancelChecker:
     def message(self) -> str | None:
         return self._message
 
-    def is_cancelled(self) -> bool:
+    def is_cancelled(self, *, force: bool = False) -> bool:
         if self._cancelled:
             return True
         now_ts = _now_ts()
-        if now_ts - self._last_check_ts < 0.8:
+        if not force and now_ts - self._last_check_ts < 0.8:
             return False
         self._last_check_ts = now_ts
         with SessionLocal() as rdb:
@@ -189,6 +194,53 @@ def _conflict_path(rel: str, ts: str) -> str:
     return f"{base}(conflict-{ts}){ext}"
 
 
+def get_openlist_task_outcome(data: dict[str, Any]) -> Literal["success", "failed", "pending", "unknown"]:
+    state = str(data.get("state", data.get("State"))).strip().lower()
+    # OpenList's tache states distinguish canceled/failed from canceling/retrying.
+    if state in {"2", "success", "succeeded"}:
+        return "success"
+    if state in {"4", "7", "canceled", "cancelled", "failed", "error"}:
+        return "failed"
+    if state in {
+        "0", "1", "3", "5", "6", "8", "9", "pending", "running", "canceling", "cancelling",
+        "errored", "failing", "waitingretry", "waiting_retry", "beforeretry", "before_retry",
+    }:
+        return "pending"
+    return "unknown"
+
+
+def copy_task_name(task):
+    name = str(task.get('name') or '')
+    if name.startswith('copy ['):
+        refs = name.split(') to [')
+        name = refs[0].partition('](')[2] if len(refs) == 2 else ''
+    return posixpath.basename(name)
+
+
+def missing_copy_task(exc):
+    return (str(getattr(exc, 'api_code', '')) == '404'
+            and 'task not found' in str(getattr(exc, 'api_message', '')).lower())
+
+
+def copy_task_lists(client, ids):
+    # Only a valid pair of listings can establish that a receipt has disappeared.
+    found = {}
+    for fetch in (client.task_undone, client.task_done):
+        response = fetch('copy')
+        rows = response.get('data')
+        if isinstance(rows, dict):
+            rows = next((rows[k] for k in ('tasks', 'items', 'content') if k in rows), None)
+        if str(response.get('code')) != '200' or not isinstance(rows, list):
+            raise RuntimeError('无法核实 AList 复制队列')
+        for row in rows:
+            if not isinstance(row, dict) or not row.get('id'):
+                raise RuntimeError('AList 复制队列条目不完整')
+            tid = str(row['id'])
+            if tid in ids:
+                found.setdefault(tid, row)
+    return found
+
+
 class SyncExecutor:
     def __init__(self, db: Session):
         self.db = db
@@ -205,9 +257,32 @@ class SyncExecutor:
         *,
         log: ExecutionLog | None = None,
         strategy_override: dict[str, Any] | None = None,
+        drama_uids: list[str] | None = None,
+        aggregate_batch: dict | None = None,
+        notify_failure: bool = True,
+        on_started: Callable[[SyncExecution], None] | None = None,
+        on_copy_tasks: Callable[[Any, list[dict[str, Any]]], None] | None = None,
     ) -> SyncExecution:
         if not bool(getattr(task, "enabled", True)):
             raise bad_request("SYNC_TASK_DISABLED", "同步任务已禁用")
+
+        manifest = None
+        if aggregate_batch is not None:
+            if aggregate_batch.get('stage') != 'library':
+                manifest = aggregate_batch.get('files')
+                if (aggregate_batch.get('stage') not in ('download', 'upload') or not isinstance(manifest, dict)
+                        or not manifest or any(not isinstance(n, str) or not n or n != _norm_rel(n)
+                                               or '/' in n or n == '..' for n in manifest)):
+                    raise bad_request('AGGREGATE_MANIFEST', '本批转存清单为空或无效，请重置进度后重新执行追剧')
+                if task.mode != 'one_way':
+                    raise bad_request('AGGREGATE_MODE', '聚合下载和上传只支持单向同步')
+                strategy_override = {**(strategy_override or {}), 'one_way_delete_extras': False}
+        elif not drama_uids:
+            # Standalone entry points must not run a private stage as a full-directory sync.
+            roles = aggregate_roles(self.db).get(task.uid)
+            if roles and (any(r['managed'] for r in roles) or not self.db.scalar(select(SyncTaskDramaLink.task_uid)
+                    .where(SyncTaskDramaLink.sync_task_uid == task.uid).limit(1))):
+                raise bad_request('AGGREGATE_OWNED', '请从聚合追剧发起，不能单独执行内部阶段')
 
         log = log or ExecutionLog()
         log.set_stage("start")
@@ -223,6 +298,10 @@ class SyncExecutor:
             self._get_openlist_client()
 
         strategy = self._load_strategy(task, override=strategy_override)
+        cleanup = None
+        if strategy.delete_source_after_success:
+            validate_source_cleanup(task, strategy.one_way_delete_extras)
+            cleanup = CleanupQueue(task.uid, source, target, drama_uids)
         if logger.isEnabledFor(logging.DEBUG):
             pass
 
@@ -279,6 +358,8 @@ class SyncExecutor:
         cancel_checker = _CancelChecker(int(execution.id))
 
         try:
+            if on_started is not None:
+                on_started(execution)
             cancel_checker.raise_if_cancelled()
             log.set_stage("scan")
             log.section("扫描文件")
@@ -300,19 +381,39 @@ class SyncExecutor:
 
             try:
                 log.line(f"扫描源端: type={source.type} path={source.path}")
-                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker)
+                source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker, manifest=manifest)
             except Exception as e:
                 log.line(f"扫描源端失败: type={source.type} path={source.path} err={str(e).strip() or type(e).__name__}")
                 raise
             try:
                 log.line(f"扫描目标端: type={target.type} path={target.path}")
-                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker)
+                target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker, manifest=manifest)
             except Exception as e:
                 log.line(f"扫描目标端失败: type={target.type} path={target.path} err={str(e).strip() or type(e).__name__}")
                 raise
 
+            if manifest is not None:
+                log.line(f'本批转存清单：{len(manifest)} 个文件，仅处理清单内文件')
+                for rel in manifest:
+                    if rel in target_map and target_map[rel].is_dir:
+                        raise RuntimeError(f'目标存在同名目录，已停止本批传输：{rel}')
+                source_map = {rel: meta for rel, meta in source_map.items()
+                              if rel in manifest and not meta.is_dir and (not manifest[rel] or meta.size == manifest[rel])}
             log.line(f"源: {len(source_map)} 项")
             log.line(f"目标: {len(target_map)} 项")
+
+            recovered = 0
+            pending = cleanup.pending() if cleanup else {}
+            if manifest is not None:
+                pending = {rel: meta for rel, meta in pending.items()
+                           if rel in manifest and (not manifest[rel] or meta[0] == manifest[rel])}
+            if cleanup and pending:
+                log.section('核对上次未清理的源文件')
+                cancel_checker.raise_if_cancelled()
+                recovered, errors = self._clean_sources(cleanup, pending, source, target, source_map,
+                                                        target_map, strategy, log, retry=True)
+                if errors:
+                    raise RuntimeError(f'有 {len(errors)} 个源文件未能确认清理，请检查执行日志')
 
             log.set_stage("diff")
             log.section("生成差异")
@@ -381,6 +482,12 @@ class SyncExecutor:
 
             file_rows: dict[str, dict[str, Any]] = {}
             if mode == "one_way":
+                if manifest is not None:
+                    for rel, size in manifest.items():
+                        dest = target_map.get(rel)
+                        if rel not in source_map and dest and not dest.is_dir and size and dest.size == size:
+                            file_rows[display_path(target, rel)] = dict(action='copy', size=size, status='skipped',
+                                                                       message='目标已核验，源已清理或变化')
                 for rel, meta in source_map.items():
                     if meta.is_dir:
                         continue
@@ -392,6 +499,8 @@ class SyncExecutor:
                     message = None
                     if tmeta is not None and not tmeta.is_dir:
                         if not strategy.overwrite:
+                            if manifest is not None and tmeta.size != meta.size:
+                                raise RuntimeError(f'目标同名文件大小不符，已停止：{rel}')
                             status = "skipped"
                             message = "exists"
                         elif _same_meta(meta, tmeta):
@@ -440,7 +549,7 @@ class SyncExecutor:
                 "total_files": int(len(file_rows)),
                 "done_files": init_done,
                 "copied_files": 0,
-                "deleted_files": 0,
+                "deleted_files": recovered,
                 "skipped_files": init_skipped,
                 "failed_files": 0,
                 "recent_events": [],
@@ -511,6 +620,11 @@ class SyncExecutor:
                     payload["message"] = str(message)
                 pending_file_updates[str(path)] = payload
 
+            copy_paths = {display_path(target, a['dst_rel']): a['src_rel'] for a in actions
+                          if a['kind'] == 'copy'} if cleanup else {}
+            confirmed: set[str] = set()
+            cleanup_errors: dict[str, str] = {}
+
             def emit_progress(event: dict[str, Any] | None = None) -> None:
                 payload: dict[str, Any] = {
                     "total_files": int(stats.get("total_files") or 0),
@@ -522,36 +636,81 @@ class SyncExecutor:
                 }
                 if event is not None:
                     payload["event"] = event
+                    if cleanup and event['action'] == 'copy' and event['status'] == 'success':
+                        rel = copy_paths[event['path']]
+                        original = source_map[rel]
+                        try:
+                            cleanup.record(rel, original.size, original.modified_at)
+                            confirmed.add(rel)
+                        except Exception as exc:
+                            cleanup_errors[rel] = f'无法保存清理记录，保留源文件: {exc}'
+                    if manifest is not None and event['status'] in ('success', 'skipped', 'failed'):
+                        persist(True)
                 log.progress(payload)
 
             persist(True)
             emit_progress(None)
 
-            self._apply_actions(
-                actions,
-                strategy=strategy,
-                log=log,
-                sync_execution_id=int(execution.id),
-                on_event=emit_progress,
-                on_persist=persist,
-                max_events=max_events,
-                stats=stats,
-                display_path=display_path,
-                on_file_update=update_file_row,
-                cancel_checker=cancel_checker,
-            )
+            stopped = None
+            try:
+                self._apply_actions(
+                    actions,
+                    strategy=strategy,
+                    log=log,
+                    sync_execution_id=int(execution.id),
+                    on_event=emit_progress,
+                    on_persist=persist,
+                    max_events=max_events,
+                    stats=stats,
+                    display_path=display_path,
+                    on_file_update=update_file_row,
+                    cancel_checker=cancel_checker,
+                    on_copy_tasks=on_copy_tasks,
+                    manifest=manifest,
+                )
+            except SyncCancelled as exc:
+                # Stop new copies, but finish the authorized cleanup for acknowledged files.
+                stopped = exc
+            if cleanup and confirmed:
+                log.set_stage('cleanup')
+                log.section('核对并删除已传输的源文件')
+                pending = {p: meta for p, meta in cleanup.pending().items() if p in confirmed}
+                removed, errors = self._clean_sources(cleanup, pending, source, target, source_map,
+                                                       target_map, strategy, log, heartbeat=persist)
+                stats['deleted_files'] += removed
+                cleanup_errors.update(errors)
+            for rel, message in cleanup_errors.items():
+                log.line(f'[fail] {rel} {message}')
+                update_file_row(display_path(target, rel), action='copy', status='failed', message=message)
+                stats['failed_files'] += 1
+            while pending_file_updates:
+                persist(True)
+            if stopped:
+                persist(True)
+                raise stopped
+            if cleanup and cancel_checker.is_cancelled(force=True):
+                persist(True)
+                raise SyncCancelled(cancel_checker.message or 'cancelled')
 
-            if mode == "two_way":
+            failed_files = int(stats.get("failed_files") or 0)
+            if failed_files:
+                log.set_stage("error")
+                log.section("同步失败")
+                log.line(f"{failed_files} 个文件同步失败")
+            elif mode == "two_way":
                 log.set_stage("rescan")
                 log.section("刷新快照")
                 cancel_checker.raise_if_cancelled()
                 source_map = self._scan_endpoint(source, strategy=strategy, cancel_checker=cancel_checker)
                 target_map = self._scan_endpoint(target, strategy=strategy, cancel_checker=cancel_checker)
 
-            self._persist_snapshots(int(task.id), source_map, target_map)
+            if not failed_files and manifest is None:
+                self._persist_snapshots(int(task.id), source_map, target_map)
 
             copied_files = int(stats.get("copied_files") or 0)
-            if copied_files <= 0:
+            if failed_files:
+                log.line("跳过插件执行: 本次同步存在失败文件")
+            elif copied_files <= 0:
                 log.set_stage("sync_plugin_run")
                 log.section("插件执行")
                 log.line("跳过: 本次无新增同步文件")
@@ -650,17 +809,21 @@ class SyncExecutor:
                     log.section("插件异常")
                     log.line(str(e).strip() or type(e).__name__)
 
-            execution.status = "success"
+            execution.status = "failed" if failed_files else "success"
             execution.finished_at = datetime.now()
             execution.stage = log.stage
             execution.stats_json = json.dumps(stats, ensure_ascii=False)
             execution.run_log = log.render()
-            execution.message = "success"
+            execution.message = f"{failed_files} 个文件同步失败" if failed_files else "success"
+            if cleanup_errors:
+                execution.message += f"，其中 {len(cleanup_errors)} 个源文件清理未完成：{next(iter(cleanup_errors.values()))}"
             execution.heartbeat_at = datetime.now()
             self.db.commit()
             _release_lock()
-            send_sync_execution_notification(self.db, task, execution)
-            log.section("同步完成")
+            if failed_files and notify_failure:
+                send_sync_execution_notification(self.db, task, execution)
+            if not failed_files:
+                log.section("同步完成")
             return execution
         except SyncCancelled as exc:
             message = str(getattr(exc, "message", None) or str(exc) or "cancelled").strip() or "cancelled"
@@ -703,7 +866,8 @@ class SyncExecutor:
             execution.heartbeat_at = datetime.now()
             self.db.commit()
             _release_lock()
-            send_sync_execution_notification(self.db, task, execution)
+            if notify_failure:
+                send_sync_execution_notification(self.db, task, execution)
             raise
 
     def _load_strategy(self, task: SyncTask, *, override: dict[str, Any] | None) -> Strategy:
@@ -739,13 +903,15 @@ class SyncExecutor:
         return Strategy(
             overwrite=_b("overwrite", False),
             one_way_delete_extras=_b("one_way_delete_extras", False),
-            force_refresh=_b("force_refresh", False),
+            delete_source_after_success=base.get('delete_source_after_success') is True,
+            force_refresh=_b("force_refresh", False) or base.get('delete_source_after_success') is True,
             concurrency=_i("concurrency", 4, 1, 32),
             request_interval_seconds=_f("request_interval_seconds", 0.0, 0.0, 5.0),
             openlist_copy_batch_size=_i("openlist_copy_batch_size", 200, 1, 5000),
         )
 
-    def _scan_endpoint(self, endpoint: Endpoint, *, strategy: Strategy, cancel_checker: _CancelChecker | None = None) -> dict[str, FileMeta]:
+    def _scan_endpoint(self, endpoint: Endpoint, *, strategy: Strategy, cancel_checker: _CancelChecker | None = None,
+                       manifest: dict | None = None) -> dict[str, FileMeta]:
         if cancel_checker is not None:
             cancel_checker.raise_if_cancelled()
         if endpoint.type == "openlist":
@@ -756,13 +922,123 @@ class SyncExecutor:
                 refresh=strategy.force_refresh,
                 interval=strategy.request_interval_seconds,
                 cancel_checker=cancel_checker,
+                manifest=manifest,
             )
         if endpoint.type == "local":
             root = _local_sync_root()
             root.mkdir(parents=True, exist_ok=True)
             base = _resolve_local_path(root, endpoint.path)
-            return self._scan_local(base, cancel_checker=cancel_checker)
+            return self._scan_local(base, cancel_checker=cancel_checker, manifest=manifest)
         raise bad_request("SYNC_ENDPOINT_INVALID", "无效的同步端点类型")
+
+    def _clean_sources(self, queue: CleanupQueue, pending: dict[str, tuple[int, float]],
+                       source: Endpoint, target: Endpoint, source_map: dict[str, FileMeta],
+                       target_map: dict[str, FileMeta], strategy: Strategy, log: ExecutionLog,
+                       *, retry: bool = False, heartbeat: Callable[[], None] | None = None) -> tuple[int, dict[str, str]]:
+        groups: dict[str, list[str]] = {}
+        errors: dict[str, str] = {}
+        removed = 0
+        for rel in pending:
+            if not rel or rel != _norm_rel(rel) or rel == '..' or rel.startswith('../'):
+                errors[rel] = '源文件相对路径无效'
+                continue
+            groups.setdefault(posixpath.dirname(rel), []).append(rel)
+
+        for parent, rels in groups.items():
+            try:
+                sources = self._cleanup_metadata(source, parent, rels, strategy)
+                targets = self._cleanup_metadata(target, parent, list(sources), strategy) if sources else {}
+            except Exception as exc:
+                log.line(f'目录核对失败，保留清理记录: {parent} {exc}')
+                errors.update(dict.fromkeys(rels, '无法核实目录内容'))
+                continue
+
+            ready, expired = [], []
+            for rel in rels:
+                original = FileMeta(False, *pending[rel])
+                current, dest = sources.get(rel), targets.get(rel)
+                if current is None:
+                    # The process may have exited after removal but before committing the receipt.
+                    expired.append(rel)
+                    source_map.pop(rel, None)
+                elif current != original:
+                    expired.append(rel)
+                    errors[rel] = '源文件已变化，旧清理记录作废'
+                elif retry and not original.modified_at:
+                    errors[rel] = '无法确认上次传输后源文件是否变化，保留源文件'
+                elif not dest or dest.is_dir or original.size < 0 or dest.size != original.size:
+                    if retry and (not dest or strategy.overwrite) and current == source_map.get(rel) and dest == target_map.get(rel):
+                        log.line(f'目标未完整收到，保留源文件并重新比对: {rel}')
+                    else:
+                        errors[rel] = '目标文件不存在或大小不符，保留源文件'
+                else:
+                    ready.append(rel)
+            queue.forget(expired)
+
+            for start in range(0, len(ready), 200):
+                batch = ready[start:start + 200]
+                if source.type == 'openlist':
+                    try:
+                        if strategy.request_interval_seconds > 0:
+                            time.sleep(strategy.request_interval_seconds)
+                        response = self._get_openlist_client().fs_remove(
+                            _join_openlist(source.path, parent), [posixpath.basename(rel) for rel in batch],
+                            allow_retry=False)
+                        if str(response.get('code')) != '200':
+                            raise RuntimeError('未确认批量删除成功')
+                        done = batch
+                    except Exception as exc:
+                        # AList can remove a prefix of the batch before reporting an error.
+                        log.line(f'批量删除异常，重新核对源目录: {parent} {exc}')
+                        try:
+                            remaining = self._cleanup_metadata(source, parent, batch, strategy)
+                        except Exception as check_error:
+                            log.line(f'无法复查源目录: {check_error}')
+                            remaining = dict.fromkeys(batch)
+                        done = [rel for rel in batch if rel not in remaining]
+                        errors.update(dict.fromkeys(remaining, '源文件未确认删除，保留记录下次重试'))
+                else:
+                    done = []
+                    for rel in batch:
+                        try:
+                            if self._delete_at(source, rel, expected=sources[rel]) != 'success':
+                                raise RuntimeError('未确认删除源文件')
+                            done.append(rel)
+                        except Exception as exc:
+                            errors[rel] = f'源文件清理未完成: {exc}'
+                queue.forget(done)
+                for rel in done:
+                    source_map.pop(rel, None)
+                    target_map[rel] = targets[rel]
+                    log.line(f'[ok] 已删除源文件: {rel}')
+                removed += len(done)
+                if heartbeat:
+                    heartbeat()
+        if retry:
+            for rel, message in errors.items():
+                log.line(f'[fail] {rel} {message}')
+        return removed, errors
+
+    def _cleanup_metadata(self, endpoint: Endpoint, parent: str, rels: list[str], strategy: Strategy) -> dict[str, FileMeta]:
+        # Only refresh directories touched by confirmed copies, never read file contents.
+        if endpoint.type == 'openlist':
+            listing = self._scan_openlist(
+                self._get_openlist_client(), _join_openlist(endpoint.path, parent), refresh=True,
+                interval=strategy.request_interval_seconds, cancel_checker=None, recursive=False,
+            )
+            return {rel: listing[posixpath.basename(rel)] for rel in rels if posixpath.basename(rel) in listing}
+        base = _resolve_local_path(_local_sync_root(), endpoint.path)
+        result = {}
+        for rel in rels:
+            path = base / rel
+            if path != _resolve_local_path(base, rel) or path.is_symlink():
+                raise RuntimeError('不能清理符号链接')
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                continue
+            result[rel] = FileMeta(not path.is_file(), st.st_size, st.st_mtime)
+        return result
 
     def _scan_openlist(
         self,
@@ -772,6 +1048,8 @@ class SyncExecutor:
         refresh: bool,
         interval: float,
         cancel_checker: _CancelChecker | None,
+        recursive: bool = True,
+        manifest: dict | None = None,
     ) -> dict[str, FileMeta]:
         root_path = str(root_path or "").strip() or "/"
         root_path = "/" + root_path.lstrip("/")
@@ -801,21 +1079,35 @@ class SyncExecutor:
                         raise bad_request("SYNC_OPENLIST_DIR_NOT_FOUND", f"OpenList 目录不存在: {abs_dir}") from exc
                     raise
                 data = resp.get("data") if isinstance(resp, dict) else None
+                if not recursive and (not isinstance(data, dict) or str(resp.get('code')) != '200'
+                                      or data.get('total') is None):
+                    raise RuntimeError('OpenList 未确认目录清单')
                 content = []
                 if isinstance(data, dict):
                     content = data.get("content") or data.get("items") or []
                     total = data.get("total") if total is None else total
+                if not recursive and (not isinstance(content, list) or not content and len(out) - 1 < int(total)):
+                    raise RuntimeError('OpenList 目录返回不完整')
                 if not isinstance(content, list):
                     content = []
                 if logger.isEnabledFor(logging.DEBUG):
                     pass
                 for item in content:
+                    if not recursive and (not isinstance(item, dict) or not str(item.get('name') or '').strip()):
+                        raise RuntimeError('OpenList 目录条目无效')
                     if not isinstance(item, dict):
+                        continue
+                    if manifest is not None and item.get('name') not in manifest:
                         continue
                     name = str(item.get("name") or "").strip()
                     if not name:
                         continue
                     is_dir = bool(item.get("is_dir") or item.get("isDir") or False)
+                    if not recursive:
+                        if name != item.get('name') or '/' in name or '\\' in name or name in ('.', '..') or name in out:
+                            raise RuntimeError('无法确认 OpenList 文件名')
+                        if not is_dir and (item.get('size') in (None, '') or item.get('is_dir', item.get('isDir')) is not False):
+                            raise RuntimeError('无法确认 OpenList 文件类型或大小')
                     size = int(item.get("size") or 0)
                     modified_at = _parse_iso_ts(
                         item.get("modified")
@@ -828,7 +1120,7 @@ class SyncExecutor:
                     )
                     rel = _norm_rel(posixpath.join(rel_dir, name))
                     out[rel] = FileMeta(is_dir=is_dir, size=size, modified_at=modified_at)
-                    if is_dir:
+                    if is_dir and recursive and manifest is None:
                         stack.append((_join_openlist(abs_dir, name), rel))
                 if total is None:
                     break
@@ -838,9 +1130,11 @@ class SyncExecutor:
                 except Exception:
                     break
                 page += 1
+            if not recursive and len(out) - 1 != int(total):
+                raise RuntimeError('OpenList 目录数量不符')
         return out
 
-    def _scan_local(self, base: Path, *, cancel_checker: _CancelChecker | None) -> dict[str, FileMeta]:
+    def _scan_local(self, base: Path, *, cancel_checker: _CancelChecker | None, manifest: dict | None = None) -> dict[str, FileMeta]:
         if not base.exists():
             return {"": FileMeta(is_dir=True, size=0, modified_at=0.0)}
         if not base.is_dir():
@@ -851,6 +1145,11 @@ class SyncExecutor:
                 cancel_checker.raise_if_cancelled()
             root_p = Path(root)
             rel_root = _norm_rel(root_p.relative_to(base).as_posix())
+            if manifest is not None:
+                for name in manifest.keys() & set(dirs):
+                    out[name] = FileMeta(is_dir=True, size=0, modified_at=0.0)
+                dirs.clear()
+                files = [name for name in files if name in manifest]
             for d in dirs:
                 p = root_p / d
                 rel = _norm_rel(posixpath.join(rel_root, d))
@@ -1099,6 +1398,8 @@ class SyncExecutor:
         display_path: Callable[[Endpoint, str], str],
         on_file_update: Callable[..., None],
         cancel_checker: _CancelChecker | None,
+        on_copy_tasks: Callable[[Any, list[dict[str, Any]]], None] | None = None,
+        manifest: dict | None = None,
     ) -> None:
         if not actions:
             return
@@ -1191,6 +1492,8 @@ class SyncExecutor:
                 push_event=_append_event,
                 flush_now=flush_now,
                 cancel_checker=cancel_checker,
+                on_copy_tasks=on_copy_tasks,
+                manifest=manifest,
             )
 
         if local_actions:
@@ -1215,6 +1518,8 @@ class SyncExecutor:
         push_event: Callable[[str, str, str], dict[str, Any]],
         flush_now: Callable[[], None],
         cancel_checker: _CancelChecker | None,
+        on_copy_tasks: Callable[[Any, list[dict[str, Any]]], None] | None = None,
+        manifest: dict | None = None,
     ) -> None:
         client = self._get_openlist_client()
 
@@ -1260,6 +1565,8 @@ class SyncExecutor:
                 for p in batch_paths:
                     push_event("copy", "syncing", p)
                 flush_now()
+                done_paths: set[str] = set()
+                calling_observer = False
                 try:
                     log.line(f"openlist fs_copy: src_dir={group['src_dir']} dst_dir={group['dst_dir']} count={len(batch)}")
                     resp = client.fs_copy(
@@ -1270,74 +1577,81 @@ class SyncExecutor:
                         skip_existing=not strategy.overwrite,
                         merge=False,
                     )
-                    tasks = []
-                    data = resp.get("data") if isinstance(resp, dict) else None
-                    if isinstance(data, dict):
-                        tasks = data.get("tasks") or []
-                    if isinstance(tasks, list) and tasks:
-                        tid_to_path: dict[str, str] = {}
-                        done_paths: set[str] = set()
-                        name_to_paths: dict[str, list[str]] = {}
-                        for bp in batch_paths:
-                            name_to_paths.setdefault(posixpath.basename(bp), []).append(bp)
-                        for idx, t in enumerate(tasks):
-                            if not isinstance(t, dict):
-                                continue
-                            tid = str(t.get("id") or "").strip()
-                            if not tid:
-                                continue
-                            mapped = None
-                            if len(tasks) == len(batch_paths) and idx < len(batch_paths):
-                                mapped = batch_paths[idx]
-                            else:
-                                tname = str(t.get("name") or "").strip()
-                                cand = posixpath.basename(tname) if tname else ""
-                                options = name_to_paths.get(cand) if cand else None
-                                if options and len(options) == 1:
-                                    mapped = options[0]
-                            if mapped:
-                                tid_to_path[tid] = mapped
+                    data = resp.get("data")
+                    if data is not None and not isinstance(data, dict):
+                        raise RuntimeError("invalid OpenList copy response data")
+                    tasks = data.get("tasks") if data is not None else None
+                    if tasks is not None and not isinstance(tasks, list):
+                        raise RuntimeError("invalid OpenList copy task list")
+                    if not tasks:
+                        if str(resp.get("code")) != "200":
+                            raise RuntimeError("OpenList did not confirm immediate copy completion")
+                        for p in batch_paths:
+                            push_event("copy", "success", p)
+                            done_paths.add(p)
+                        continue
 
-                        def _emit_terminal(tid: str, data: dict[str, Any]) -> None:
-                            path = tid_to_path.get(str(tid))
-                            if not path or path in done_paths:
-                                return
-                            done_paths.add(path)
-                            state_raw: Any = data.get("state") if "state" in data else data.get("State")
-                            state = str(state_raw or "").strip().lower()
-                            status_raw: Any = data.get("status") if "status" in data else data.get("Status")
-                            status_text = str(status_raw or "").strip().lower()
-                            err_raw: Any = data.get("error") if "error" in data else data.get("Error")
-                            err = str(err_raw or "").strip()
-                            failed = False
-                            if err:
-                                failed = True
-                            if not failed and ("fail" in status_text or "error" in status_text):
-                                failed = True
-                            if not failed:
-                                try:
-                                    sv = int(state) if state.isdigit() else None
-                                except Exception:
-                                    sv = None
-                                if sv is not None and sv in {4, 5}:
-                                    failed = True
-                            push_event("copy", "failed" if failed else "success", path, message=(err if failed else None))
-                            flush_now()
-
-                        self._wait_openlist_tasks(
-                            client,
-                            "copy",
-                            tasks,
-                            log=log,
-                            flush_now=flush_now,
-                            on_item_progress=lambda tid, p: (push_event("copy", "syncing", tid_to_path.get(str(tid)) or "", message=f"{float(p):.1f}%") if tid_to_path.get(str(tid)) and (tid_to_path.get(str(tid)) not in done_paths) else None),
-                            on_terminal=_emit_terminal,
-                            cancel_checker=cancel_checker,
-                        )
-                    for p in batch_paths:
-                        if p in done_paths:
+                    if on_copy_tasks is not None:
+                        calling_observer = True
+                        on_copy_tasks(client, [dict(t) for t in tasks if isinstance(t, dict)])
+                        calling_observer = False
+                    tid_to_path: dict[str, str] = {}
+                    task_ids: set[str] = set()
+                    name_to_path = {posixpath.basename(p): p for p in batch_paths}
+                    mapped_paths: set[str] = set()
+                    mapping_error = None
+                    for t in tasks:
+                        if not isinstance(t, dict):
+                            mapping_error = "invalid OpenList copy task"
                             continue
-                        push_event("copy", "success", p)
+                        tid = str(t.get("id") or "").strip()
+                        task_name = str(t.get('name') or '')
+                        path = name_to_path.get(task_name) or name_to_path.get(copy_task_name(t))
+                        if not tid or not path or tid in task_ids or path in mapped_paths:
+                            mapping_error = f"cannot uniquely map OpenList copy task {tid!r} to a requested file"
+                        else:
+                            tid_to_path[tid] = path
+                            mapped_paths.add(path)
+                        if tid:
+                            task_ids.add(tid)
+
+                    def _emit_terminal(tid: str, status: str, message: str | None) -> None:
+                        if not mapping_error:
+                            path = tid_to_path[tid]
+                            push_event("copy", status, path, message=message)
+                            done_paths.add(path)
+                            if manifest is None:
+                                flush_now()
+
+                    def _verify_missing(ids):
+                        names = {tid: posixpath.basename(tid_to_path[tid]) for tid in ids}
+                        self.verify_received(Endpoint('openlist', group['dst_dir']), names.values(), manifest, strategy)
+                        for tid in ids:
+                            _emit_terminal(tid, 'skipped', 'AList 回执已丢失，目标文件已核验，保留源文件')
+
+                    def _emit_progress(tid: str, progress: float) -> None:
+                        path = tid_to_path.get(tid)
+                        if path and not mapping_error:
+                            push_event("copy", "syncing", path, message=f"{progress:.1f}%")
+
+                    self._wait_openlist_tasks(
+                        client,
+                        "copy",
+                        task_ids,
+                        log=log,
+                        flush_now=flush_now,
+                        on_item_progress=_emit_progress,
+                        on_terminal=_emit_terminal,
+                        cancel_checker=cancel_checker,
+                        on_missing=_verify_missing if manifest is not None and not mapping_error else None,
+                    )
+                    if mapping_error:
+                        raise RuntimeError(mapping_error)
+                    for p in batch_paths:
+                        if p not in done_paths:
+                            push_event("copy", "failed", p, message="OpenList did not confirm a copy task for this file")
+                except SyncCancelled:
+                    raise
                 except Exception as e:
                     log.line(
                         "openlist fs_copy failed: "
@@ -1347,7 +1661,11 @@ class SyncExecutor:
                         f"http_status={getattr(e, 'http_status', None)} api_code={getattr(e, 'api_code', None)} api_message={getattr(e, 'api_message', None)}"
                     )
                     for p in batch_paths:
-                        push_event("copy", "failed", p, message=str(e))
+                        if p not in done_paths:
+                            push_event("copy", "failed", p, message=str(e).strip() or type(e).__name__)
+                    if calling_observer or manifest is not None:
+                        flush_now()
+                        raise
 
         for dst_dir, names in delete_groups.items():
             for i in range(0, len(names), 200):
@@ -1368,36 +1686,46 @@ class SyncExecutor:
                         push_event("delete", "failed", posixpath.normpath(posixpath.join(dst_dir, str(name))), message=str(e))
         return
 
+    def verify_received(self, target, names, manifest, strategy):
+        names = set(names)
+        if not names or any(not manifest.get(name) or int(manifest[name]) <= 0 for name in names):
+            raise RuntimeError('无法确认回执缺失文件的名称或大小')
+        actual = self._cleanup_metadata(target, '', list(names), strategy)
+        if any(n not in actual or actual[n].is_dir or actual[n].size != manifest[n] for n in names):
+            raise RuntimeError('AList 回执已丢失，目标文件缺失或大小不符，已停止后续批次')
+
     def _wait_openlist_tasks(
         self,
         client,
         task_type: str,
-        tasks: list[Any],
+        task_ids: set[str],
         *,
         log: ExecutionLog,
+        on_terminal: Callable[[str, str, str | None], None],
         flush_now: Callable[[], None] | None = None,
-        on_progress: Callable[[float | None], None] | None = None,
         on_item_progress: Callable[[str, float], None] | None = None,
-        on_terminal: Callable[[str, dict[str, Any]], None] | None = None,
         cancel_checker: _CancelChecker | None,
+        on_missing: Callable[[set[str]], None] | None = None,
     ) -> None:
-        tids: list[str] = []
-        for t in tasks:
-            if isinstance(t, dict):
-                tid = str(t.get("id") or "").strip()
-                if tid:
-                    tids.append(tid)
-        if not tids:
-            return
-        pending = set(tids)
+        pending = set(task_ids)
         last_print = 0.0
         start_ts = _now_ts()
-        fail_counts: dict[str, int] = {tid: 0 for tid in tids}
-        progresses: dict[str, float | None] = {tid: None for tid in tids}
-        states: dict[str, str] = {tid: "" for tid in tids}
-        terminal_sent: set[str] = set()
-        progress_last_emit: dict[str, float] = {tid: 0.0 for tid in tids}
-        progress_last_val: dict[str, float | None] = {tid: None for tid in tids}
+        fail_counts: dict[str, int] = {}
+        progress_last_emit: dict[str, float] = {}
+        progress_last_val: dict[str, float] = {}
+
+        def finish(tid: str, data: dict[str, Any]) -> None:
+            outcome = get_openlist_task_outcome(data)
+            state = data.get("state", data.get("State"))
+            if outcome == "success":
+                on_terminal(tid, "success", None)
+            elif outcome == "failed":
+                err = str(data.get("error", data.get("Error")) or "").strip()
+                on_terminal(tid, "failed", err or f"OpenList task {tid} did not succeed (state={state!r})")
+            else:
+                on_terminal(tid, "failed", f"OpenList task {tid} has no confirmed final state (state={state!r})")
+            pending.remove(tid)
+
         while pending:
             if cancel_checker is not None and cancel_checker.is_cancelled():
                 try:
@@ -1407,113 +1735,77 @@ class SyncExecutor:
                 if flush_now is not None:
                     flush_now()
                 raise SyncCancelled(cancel_checker.message or "cancelled")
-            done: set[str] = set()
+            missing = set()
             for tid in list(pending):
+                info_error = None
                 try:
                     info = client.task_info(task_type, tid)
-                    data = info.get("data") if isinstance(info, dict) else None
-                    state_raw: Any = ""
-                    state = ""
-                    progress = None
-                    if isinstance(data, dict):
-                        state_raw = data.get("state") if "state" in data else data.get("State")
-                        state = str(state_raw or "").strip().lower()
-                        progress = data.get("progress")
-                    prev_state = states.get(tid) or ""
-                    prev_progress = progresses.get(tid)
-                    try:
-                        progresses[tid] = float(progress) if progress is not None and str(progress).strip() != "" else None
-                    except Exception:
-                        progresses[tid] = None
-                    if on_item_progress is not None:
-                        pv = progresses.get(tid)
-                        if pv is not None:
-                            now_ts = _now_ts()
-                            last_ts = float(progress_last_emit.get(tid) or 0.0)
-                            last_val = progress_last_val.get(tid)
-                            if now_ts - last_ts >= 2.0:
-                                if last_val is None or abs(float(pv) - float(last_val)) >= 0.5 or now_ts - last_ts >= 6.0:
-                                    try:
-                                        on_item_progress(tid, float(pv))
-                                    except Exception:
-                                        pass
-                                    progress_last_emit[tid] = now_ts
-                                    progress_last_val[tid] = float(pv)
-                    if logger.isEnabledFor(logging.DEBUG):
-                        states[tid] = state
-                        cur_progress = progresses.get(tid)
-                        changed = (state != prev_state) or (
-                            (cur_progress is not None and prev_progress is not None and abs(float(cur_progress) - float(prev_progress)) >= 5.0)
-                            or (cur_progress is not None and prev_progress is None)
-                            or (cur_progress is None and prev_progress is not None)
-                        )
-                        if changed:
-                            pass
-
-                    terminal = False
-                    if state in {"succeeded", "success", "finished", "done", "completed", "failed", "error", "canceled", "cancelled"}:
-                        terminal = True
-                    if not terminal:
-                        try:
-                            sv = int(state) if state.isdigit() else None
-                        except Exception:
-                            sv = None
-                        if sv is not None:
-                            if sv in {2, 3, 4, 5}:
-                                terminal = True
-                        if not terminal and progress is not None:
-                            try:
-                                if float(progress) >= 100.0:
-                                    terminal = True
-                            except Exception:
-                                pass
-
-                    if terminal:
-                        if on_terminal is not None and tid not in terminal_sent and isinstance(data, dict):
-                            try:
-                                on_terminal(tid, dict(data))
-                            except Exception:
-                                pass
-                            terminal_sent.add(tid)
-                        done.add(tid)
-                    if _now_ts() - last_print > 2:
-                        log.line(f"openlist task {tid}: state={state} raw_state={state_raw} progress={progress}")
-                        if flush_now is not None:
-                            flush_now()
+                    data = info.get("data")
                 except Exception as e:
-                    fail_counts[tid] = int(fail_counts.get(tid) or 0) + 1
-                    if logger.isEnabledFor(logging.DEBUG):
-                        pass
+                    data = None
+                    info_error = e
+                if not isinstance(data, dict) or ("id" in data and str(data["id"]).strip() != tid):
+                    data = {}
+                outcome = get_openlist_task_outcome(data)
+                if outcome == "unknown":
+                    fail_counts[tid] = fail_counts.get(tid, 0) + 1
                     if fail_counts[tid] >= 3:
+                        if on_missing and missing_copy_task(info_error):
+                            missing.add(tid)
+                            continue
                         try:
-                            d = client.task_done(task_type)
-                            dd = d.get("data") if isinstance(d, dict) else None
-                            items = []
-                            if isinstance(dd, dict):
-                                items = dd.get("tasks") or dd.get("items") or dd.get("content") or []
-                            if isinstance(items, list):
-                                for it in items:
-                                    if isinstance(it, dict) and str(it.get("id") or "").strip() == tid:
-                                        log.line(f"openlist task {tid}: found in done list, treat as done")
-                                        done.add(tid)
-                                        raise StopIteration()
-                        except StopIteration:
-                            pass
+                            items = client.task_done(task_type).get("data")
                         except Exception:
-                            pass
-                    if _now_ts() - last_print > 2:
+                            items = None
+                        if isinstance(items, dict):
+                            items = items.get("tasks") or items.get("items") or items.get("content")
+                        matches = [it for it in items if isinstance(it, dict) and str(it.get("id") or "").strip() == tid] if isinstance(items, list) else []
+                        if matches:
+                            log.line(f"openlist task {tid}: found in done list")
+                            finish(tid, matches[0] if len(matches) == 1 else {})
+                            continue
+                        if info_error is None:
+                            finish(tid, data)
+                            continue
+                    if info_error is not None and _now_ts() - last_print > 2:
                         log.line(
-                            f"openlist task {tid}: info failed err={str(e).strip() or type(e).__name__} "
-                            f"http_status={getattr(e, 'http_status', None)} api_code={getattr(e, 'api_code', None)} api_message={getattr(e, 'api_message', None)}"
+                            f"openlist task {tid}: info failed err={str(info_error).strip() or type(info_error).__name__} "
+                            f"http_status={getattr(info_error, 'http_status', None)} api_code={getattr(info_error, 'api_code', None)} "
+                            f"api_message={getattr(info_error, 'api_message', None)}"
                         )
                         if flush_now is not None:
                             flush_now()
                     continue
-            if done:
-                pending -= done
-            if on_progress is not None:
-                vals = [v for v in progresses.values() if isinstance(v, (int, float))]
-                on_progress((sum(vals) / len(vals)) if vals else None)
+
+                fail_counts[tid] = 0
+                progress = data.get("progress")
+                if on_item_progress is not None and progress is not None:
+                    try:
+                        pv = float(progress)
+                    except (TypeError, ValueError):
+                        pv = None
+                    now_ts = _now_ts()
+                    since_last = now_ts - progress_last_emit.get(tid, 0.0)
+                    last_val = progress_last_val.get(tid)
+                    if pv is not None and since_last >= 2.0 and (last_val is None or abs(pv - last_val) >= 0.5 or since_last >= 6.0):
+                        on_item_progress(tid, pv)
+                        progress_last_emit[tid] = now_ts
+                        progress_last_val[tid] = pv
+                if outcome in {"success", "failed"}:
+                    finish(tid, data)
+                if _now_ts() - last_print > 2:
+                    log.line(f"openlist task {tid}: state={data.get('state', data.get('State'))} progress={progress}")
+                    if flush_now is not None:
+                        flush_now()
+            if missing:
+                listed = copy_task_lists(client, missing)
+                for tid, row in listed.items():
+                    if get_openlist_task_outcome(row) in ('success', 'failed'):
+                        finish(tid, row)
+                missing.difference_update(listed)
+                if missing:
+                    on_missing(missing)
+                    pending.difference_update(missing)
             if not pending:
                 break
             if _now_ts() - start_ts > 6 * 3600:
@@ -1902,15 +2194,6 @@ class SyncExecutor:
         on_chunk: Callable[[int], None] | None = None,
     ) -> str:
         client = self._get_openlist_client()
-        if src_rel == dst_rel:
-            src_abs = _join_openlist(src_base, src_rel)
-            dst_dir = posixpath.dirname(_join_openlist(dst_base, dst_rel)) or "/"
-            src_dir = posixpath.dirname(src_abs) or "/"
-            name = posixpath.basename(src_abs)
-            self._ensure_openlist_abs_dir(client, dst_dir)
-            client.fs_copy(src_dir, dst_dir, [name], overwrite=strategy.overwrite, skip_existing=not strategy.overwrite, merge=False)
-            return "success"
-
         root = _local_sync_root()
         tmp_dir = root / ".tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1950,7 +2233,7 @@ class SyncExecutor:
                 pass
         return "success"
 
-    def _delete_at(self, dst: Endpoint, dst_rel: str) -> str:
+    def _delete_at(self, dst: Endpoint, dst_rel: str, *, expected: FileMeta | None = None) -> str:
         dst_rel = _norm_rel(dst_rel)
         if dst.type == "openlist":
             client = self._get_openlist_client()
@@ -1964,6 +2247,10 @@ class SyncExecutor:
             base = _resolve_local_path(root, dst.path)
             p = _resolve_local_path(base, dst_rel)
             if p.exists() and p.is_file():
+                if expected is not None:
+                    st = p.stat()
+                    if p != base / dst_rel or expected != FileMeta(False, st.st_size, st.st_mtime):
+                        raise RuntimeError('源文件已变化')
                 p.unlink()
                 return "success"
             return "skipped"

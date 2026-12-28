@@ -29,15 +29,204 @@ class Auto_unarchive:
                 if key in kwargs:
                     setattr(self, key, kwargs[key])
 
+    @staticmethod
+    def is_archive(name):
+        return bool(re.search(r"\.(zip|rar|7z)$", name, re.I))
+
+    def enabled_for(self, task):
+        config = task.get('addition', {}).get(self.plugin_name, self.default_task_config)
+        return str(self.global_enable).lower() == 'true' or bool(config.get('enable'))
+
+    @staticmethod
+    def _renamer(task):
+        from app.extensions.runtime.magic_rename import MagicRename
+        pattern = str(task.get('pattern') or '').strip()
+        replace = str(task.get('replace') or '').strip()
+        if not pattern and not replace:
+            return None
+        mr = MagicRename()
+        mr.taskname = str(task.get('taskname') or '').strip()
+        mr._resolved_pattern, mr._resolved_replace = mr.magic_regex_conv(pattern, replace)
+        return mr
+
+    @staticmethod
+    def _listing(account, folder):
+        response = account.ls_dir(folder, max_items=0)
+        items = (response.get('data') or {}).get('list')
+        if response.get('code') != 0 or not isinstance(items, list):
+            raise RuntimeError('无法核对夸克解压目录')
+        total = (response.get('metadata') or {}).get('_total')
+        if total is not None and int(total) != len(items):
+            raise RuntimeError('夸克解压目录返回不完整')
+        return items
+
+    def _extract_jobs(self, account, jobs, checkpoint):
+        waiting = [name for name, job in jobs.items() if not job.get('folder') and not job.get('id')]
+        active = [name for name, job in jobs.items() if not job.get('folder') and job.get('id')]
+        deadline = time.monotonic() + 600
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise RuntimeError('夸克自动解压超时（整批10分钟），已暂停后续同步，保留进度待续接')
+            return seconds
+
+        limit = max(1, int(self.max_concurrent))
+        while waiting or active:
+            while waiting and len(active) < limit:
+                remaining()
+                name = waiting.pop(0)
+                job = jobs[name]
+                if job.get('submitting'):
+                    raise RuntimeError(f'上次解压提交结果未知，请核对夸克任务后重置：{name}')
+                job['submitting'] = True
+                checkpoint()
+                try:
+                    timeout = remaining()
+                except RuntimeError:
+                    job.pop('submitting')
+                    raise
+                res = account.unarchive(job['fid'], '0', timeout=timeout)
+                if int(res.get('status') or 0) >= 500:
+                    remaining()
+                    raise RuntimeError(f'解压提交结果未知，请核对夸克任务后重置：{name}')
+                if res.get('code') not in (0, None):
+                    job.pop('submitting')
+                    checkpoint()
+                    raise RuntimeError(f'夸克解压提交失败：{name} {res.get("message", "")}')
+                task_id = (res.get('data') or {}).get('task_id')
+                if res.get('code') != 0 or not task_id:
+                    raise RuntimeError(f'夸克未确认解压任务号：{name}')
+                job.update(id=task_id)
+                job.pop('submitting')
+                checkpoint()
+                active.append(name)
+            for name in active[:]:
+                job = jobs[name]
+                res = account.query_task(job['id'], poll_once=True, timeout=remaining())
+                remaining()
+                data = res.get('data') or {}
+                if res.get('status') != 200 or data.get('status') is None:
+                    raise RuntimeError(f'无法确认夸克解压状态：{name}')
+                result = data.get('unarchive_result') or {}
+                if data['status'] == 4:
+                    job.pop('id')
+                    checkpoint()
+                    raise RuntimeError(f'夸克解压失败：{name} {result.get("message") or data.get("message") or ""}')
+                if data['status'] != 2:
+                    continue
+                roots = result.get('list') or []
+                if (len(roots) != 1 or roots[0].get('file_name') != os.path.splitext(name)[0]
+                        or not roots[0].get('fid') or str(roots[0]['fid']) == '0'):
+                    raise RuntimeError(f'未能唯一确认夸克解压目录：{name}')
+                job['folder'] = str(roots[0]['fid'])
+                checkpoint()
+                active.remove(name)
+            if active:
+                time.sleep(min(5, remaining()))
+
+    def extract_batch(self, task, account, target, intent, archives, checkpoint):
+        # Persist the remote identities, not a before/after directory difference.
+        current = self._listing(account, target)
+        jobs = intent.setdefault('unarchive', {})
+        plain = {}
+        plain_ids = {}
+        for name in intent['names']:
+            matches = [i for i in current if i.get('file_name') == name and not i.get('dir')]
+            if name in jobs and jobs[name].get('verified') and not matches:
+                continue
+            if len(matches) != 1 or not matches[0].get('fid'):
+                raise RuntimeError(f'夸克保存目录未确认本批文件：{name}')
+            item = matches[0]
+            if name not in archives:
+                plain[name] = int(item['size'])
+                plain_ids[name] = str(item['fid'])
+                continue
+            fid = str(item['fid'])
+            if jobs.setdefault(name, {'fid': fid})['fid'] != fid:
+                raise RuntimeError(f'原压缩包已变化：{name}')
+        self._extract_jobs(account, jobs, checkpoint)
+        mr = self._renamer(task)
+        outputs = {}
+        occupied = {i.get('file_name'): str(i.get('fid')) for i in current}
+        folders = set()
+        for job in jobs.values():
+            folder = job['folder']
+            if folder == target or folder in folders or folder in {v['fid'] for v in jobs.values()}:
+                raise RuntimeError('解压目录与保存位置冲突')
+            folders.add(folder)
+            if 'outputs' not in job:
+                items = self._listing(account, folder)
+                if not items or any(i.get('dir') or not i.get('fid') or not i.get('file_name') for i in items):
+                    raise RuntimeError('解压目录为空、含子目录或文件信息不完整，已保留原包')
+                files = []
+                for item in items:
+                    src = item['file_name']
+                    dst = (mr.sub(mr._resolved_pattern, mr._resolved_replace, src) if mr else None) or src
+                    if (self.is_archive(src) or self.is_archive(dst) or dst.strip() != dst or dst in ('.', '..')
+                            or '/' in dst or '\\' in dst or item.get('size') is None):
+                        raise RuntimeError(f'无法安全传输解压文件：{src}')
+                    files.append(dict(fid=str(item['fid']), src=src, name=dst, size=int(item['size'])))
+                job['outputs'] = files
+                checkpoint()
+            for f in job['outputs']:
+                if (f['fid'] in outputs or f['name'] in plain or any(occupied.get(n, f['fid']) != f['fid']
+                        for n in (f['src'], f['name']))):
+                    raise RuntimeError(f'解压文件同名冲突：{f["name"]}')
+                occupied[f['src']] = occupied[f['name']] = f['fid']
+                outputs[f['fid']] = f
+
+        saved = {str(i.get('fid')): i for i in current}
+        missing = [fid for fid in outputs if fid not in saved]
+        if missing and account.move_files(missing, target).get('code') != 0:
+            raise RuntimeError('夸克解压文件移动失败，已保留原包')
+        for fid, f in outputs.items():
+            name = saved[fid]['file_name'] if fid in saved else f['src']
+            if name != f['name'] and (name != f['src'] or account.rename(fid, f['name']).get('code') != 0):
+                raise RuntimeError(f'夸克解压文件重命名失败：{f["name"]}')
+        final = self._listing(account, target)
+        manifest = {**plain, **{f['name']: f['size'] for f in outputs.values()}}
+        expected_ids = {**plain_ids, **{f['name']: fid for fid, f in outputs.items()}}
+        for name, size in manifest.items():
+            matches = [i for i in final if i.get('file_name') == name]
+            if (len(matches) != 1 or str(matches[0].get('fid')) != expected_ids[name] or matches[0].get('dir')
+                    or matches[0].get('size') is None or int(matches[0]['size']) != size):
+                raise RuntimeError(f'夸克保存目录尚未确认解压结果：{name}')
+        # A previous cleanup may have finished before the transfer checkpoint was committed.
+        if intent.get('cleanup_done'):
+            return manifest
+        cfg = task.get('addition', {}).get(self.plugin_name, self.default_task_config)
+        clean = cfg.get('auto_clean', True)
+        cleanup = []
+        for name, job in jobs.items():
+            job['verified'] = True
+            if clean:
+                if not any(str(i.get('fid')) == job['fid'] and i.get('file_name') == name for i in final):
+                    continue
+                cleanup.append(job['fid'])
+            if not clean or cfg.get('auto_clean_zipdir', False):
+                if job.get('cleaning_folder') and not clean:
+                    continue
+                if not self._listing(account, job['folder']):
+                    cleanup.append(job['folder'])
+                    job['cleaning_folder'] = True
+            elif account.rename(job['folder'], name).get('code') != 0:
+                raise RuntimeError(f'夸克解压目录占位失败：{name}')
+        checkpoint()
+        if cleanup and account.delete(cleanup).get('code') != 0:
+            raise RuntimeError('夸克解压清理失败，已保留解压结果')
+        intent['cleanup_done'] = True
+        checkpoint()
+        return manifest
+
     def run(self, task, **kwargs):
         account = kwargs.get("account")
         tree = kwargs.get("tree")
 
         task_config = task.get("addition", {}).get(self.plugin_name, self.default_task_config)
 
-        if not str(self.global_enable).lower() == "true":
-            if not task_config.get("enable"):
-                return task
+        if not self.enabled_for(task):
+            return task
 
         # 任务配置中是否自动删除原始文件
         self.auto_clean = task_config.get("auto_clean", True)
@@ -62,25 +251,16 @@ class Auto_unarchive:
                 for node in tree.all_nodes()
                 if node.data
                 and not node.data.get("is_dir")
-                and re.search(r"\.(zip|rar|7z)$", node.tag, re.I)
+                and self.is_archive(node.tag)
             ]
             if not all_zip_nodes:
                 return task
 
             # 加载重命名规则
-            from app.extensions.runtime.magic_rename import MagicRename
-            task_pattern = str(task.get("pattern") or "").strip()
-            task_replace = str(task.get("replace") or "").strip()
-            mr = None
-            if task_pattern or task_replace:
-                try:
-                    mr = MagicRename()
-                    mr.taskname = str(task.get("taskname") or "").strip()
-                    task_pattern, task_replace = mr.magic_regex_conv(task_pattern, task_replace)
-                    mr._resolved_pattern = task_pattern
-                    mr._resolved_replace = task_replace
-                except Exception:
-                    mr = None
+            try:
+                mr = self._renamer(task)
+            except Exception:
+                mr = None
 
             wait_list = all_zip_nodes.copy()  # 等待提交队列
             active_tasks = []  # 正在解压队列

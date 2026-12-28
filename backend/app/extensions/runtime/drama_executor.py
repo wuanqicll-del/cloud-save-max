@@ -15,6 +15,7 @@ from app.core.settings import settings
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.magic_rename import MagicRename
 from app.extensions.runtime.retry_utils import RetryResult, retry_call, summarize_payload
+from app.services.drama_sizes import min_size_bytes
 from app.services.year_filter import active_filter_year, share_path_year_reason, year_allowed
 
 
@@ -27,24 +28,6 @@ class SkipTask(Exception):
 
 
 T = TypeVar("T")
-
-
-def _parse_size(size_str: str) -> int | None:
-    """将 '100MB' 等大小字符串解析为字节数"""
-    if not size_str or not size_str.strip():
-        return None
-    s = size_str.strip().upper()
-    units = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-    for suffix, multiplier in sorted(units.items(), key=lambda x: -len(x[0])):
-        if s.endswith(suffix):
-            try:
-                return int(float(s[: -len(suffix)]) * multiplier)
-            except (ValueError, TypeError):
-                return None
-    try:
-        return int(float(s))
-    except (ValueError, TypeError):
-        return None
 
 
 def _validate_code_status(action: str, resp: Any) -> RetryResult:
@@ -445,8 +428,8 @@ class DramaTaskExecutor:
 
         min_size_str = str(addition.get("min_size") or "").strip()
         if min_size_str:
-            min_bytes = _parse_size(min_size_str)
-            if min_bytes is not None and min_bytes > 0:
+            min_bytes = min_size_bytes(min_size_str)
+            if min_bytes > 0:
                 before = len(files)
                 files = [f for f in files if (_to_size(f.get("size")) or 0) >= min_bytes]
                 removed = before - len(files)
@@ -478,7 +461,11 @@ class DramaTaskExecutor:
                     self._line(f"文件筛选：移除 {removed} 个不匹配的文件")
 
         from app.db.session import SessionLocal
-        from app.extensions.runtime.rename_engine import build_rename_engine
+        from app.extensions.runtime.rename_engine import build_rename_engine, transfer_name
+        from app.services.drama_share_consecutive import file_date_allowed, standard_episode
+        aggregate = bool((self.task_data.get('extra') or {}).get('aggregate'))
+        if aggregate and addition.get('file_min_date'):
+            files = [f for f in files if file_date_allowed(_get_updated_at(f), addition['file_min_date'])]
 
         with SessionLocal() as _plan_db:
             mr = build_rename_engine(
@@ -487,8 +474,13 @@ class DramaTaskExecutor:
                 names=[_get_name(raw) for raw in files],
                 log=self._line,
             )
+        if not aggregate and addition.get('file_min_date') and getattr(getattr(mr, 'plan', None), 'ordered_numbers', None):
+            eligible = [f for f in files if file_date_allowed(_get_updated_at(f), addition['file_min_date'])]
+            if len(eligible) != len(files):
+                files = eligible
+                mr = mr.for_folder(_get_name(raw) for raw in files)
         fatal_reason = getattr(getattr(mr, "plan", None), "fatal_reason", None)
-        if fatal_reason:
+        if fatal_reason and not aggregate:
             raise RuntimeError(str(fatal_reason))
         pattern, replace = mr.magic_regex_conv(pattern, replace)
         compiled_search = re.compile(pattern, re.IGNORECASE) if pattern else None
@@ -541,11 +533,19 @@ class DramaTaskExecutor:
                             continue
                     except Exception:
                         pass
-            file_name_re = mr.sub(pattern, replace, origin_name) if (pattern or replace) else origin_name
+            numbered = aggregate and standard_episode(origin_name)
+            if aggregate and not numbered and compiled_search and not compiled_search.search(origin_name):
+                continue
+            file_name_re = transfer_name(mr, pattern, replace, origin_name)
+            if aggregate and (file_name_re in dest_filename_list or standard_episode(file_name_re) in dest_episode_set):
+                continue
             if not file_name_re:
                 # TMDB 对照不上的正片不转存，避免留下错编号文件
                 reason = getattr(mr, "blocked_reason", lambda _n: None)(origin_name)
-                self._line(f"TMDB 重命名跳过：{origin_name} 原因={reason or '无法对照 TMDB 集号'}")
+                if self.log and getattr(mr, 'plan', None) is not None:
+                    reason = fatal_reason or reason or '无法对照 TMDB 集号'
+                    self.log.tmdb_skips.setdefault(reason, set()).add(origin_name)
+                self._line(f"重命名跳过：{origin_name} 原因={reason or '重命名结果为空'}")
                 continue
             candidates.append(
                 {
@@ -566,6 +566,8 @@ class DramaTaskExecutor:
             if not target:
                 continue
             key = os.path.splitext(target)[0] if ignore_extension else target
+            if aggregate and (key_ep := standard_episode(target)):
+                key = str(key_ep)
             sz = _to_size(f.get("size"))
             ts = _to_ts(f.get("updated_at"))
             score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
@@ -735,6 +737,14 @@ class DramaTaskExecutor:
                     self._line(f"跳过: 星期 {now.isoweekday()} 不在 {sorted(list(week))}")
                     raise SkipTask("不在允许运行的星期范围内")
 
+        batch = self.task_data.get('_aggregate_batch')
+        if batch:
+            batch.refresh_initial()
+        if batch and not self.task_data.get('shareurl'):
+            tree = Tree()
+            tree.create_node(str(self.task_data.get('taskname') or ''), 'root')
+            self._line('当前网盘无已保存链接，进入自动换链')
+            return tree
         self._set_stage("share_parse")
         self._section("解析分享链接")
         pwd_id, passcode, extracted_pdir_fid, _ = self.adapter.extract_url(self.task_data.get("shareurl") or "")
@@ -803,7 +813,8 @@ class DramaTaskExecutor:
         root_files = [raw for raw in share_items if not _is_dir(raw)]
         self._set_stage("plan_transfer")
         self._section("生成转存计划")
-        plan = self._plan_transfer(share_files=self._iter_files(root_files), dest_file_list=dest_file_list)
+        known_files = batch.primary_files if batch and batch.drive == 'quark' else dest_file_list
+        plan = self._plan_transfer(share_files=self._iter_files(root_files), dest_file_list=known_files)
         self._line(f"待转存文件数: {len(plan)}")
 
         # 连贯集数过滤：只转存从当前进度+1开始的连贯集数
@@ -813,7 +824,9 @@ class DramaTaskExecutor:
         from sqlalchemy import select as sa_select
         task_uid = str(self.task_data.get("task_uid") or "").strip()
         snap = None
-        if task_uid:
+        if batch:
+            snap = batch.snapshot
+        elif task_uid:
             with SessionLocal() as snap_db:
                 snap = snap_db.execute(sa_select(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == task_uid)).scalars().first()
         current_ep = int(getattr(snap, "saved_latest_episode", None) or 0) if snap else 0
@@ -831,8 +844,7 @@ class DramaTaskExecutor:
             min_size_str = str(addition.get("min_size") or "").strip()
             filter_words_str = str(addition.get("filter_words") or "").strip()
             file_filter_str = str(addition.get("file_filter") or "").strip()
-            from app.services.drama_share_consecutive import _parse_size
-            _min_size = _parse_size(min_size_str) if min_size_str else 0
+            _min_size = min_size_bytes(min_size_str)
             _filter_words = [w.strip() for w in filter_words_str.split("|") if w.strip()] if filter_words_str else []
             _file_filter_words = [w.strip().lower() for w in file_filter_str.split("|") if w.strip()] if file_filter_str else []
             _file_filter_is_any = str(addition.get("file_filter_mode") or "all").strip().lower() == "any"
@@ -849,7 +861,7 @@ class DramaTaskExecutor:
                     task_data=self.task_data,
                     rule_requires_pattern=True,
                 )
-                if getattr(getattr(mr_ep, "plan", None), "fatal_reason", None):
+                if not batch and getattr(getattr(mr_ep, "plan", None), "fatal_reason", None):
                     mr_ep = None
                 groups = fetch_share_file_list_grouped(_ep_db, shareurl, folder_filter=folder_filter, folder_exclude=folder_exclude, folder_filter_mode=folder_filter_mode, folder_exclude_mode=folder_exclude_mode, folder_priority=folder_priority, folder_priority_mode=folder_priority_mode, filter_year=active_filter_year(addition))
             # 没有重命名规则时跳过连贯性检查
@@ -875,11 +887,9 @@ class DramaTaskExecutor:
                     before = len(plan)
                     plan_filtered = []
                     for p in plan:
-                        _, ep = _ext_ep(p.target_name or p.origin_name, mr=mr_ep)
-                        if ep is not None and ep in allowed_eps:
+                        season, ep = _ext_ep(p.target_name or p.origin_name, mr=mr_ep)
+                        if ep is not None and ep in allowed_eps and (not batch or batch.accepts_season(season)):
                             plan_filtered.append(p)
-                        else:
-                            pass
                     plan = plan_filtered
                     removed = before - len(plan)
                     if removed:
@@ -888,6 +898,11 @@ class DramaTaskExecutor:
                     self._line("连贯集数过滤：无连贯集数，取消转存")
                     plan = []
 
+        if batch and plan:
+            batch.record_plan(plan)
+            if batch.drive == 'quark':
+                staged = {_get_name(raw) for raw in dest_file_list if not _is_dir(raw)}
+                plan = [item for item in plan if item.target_name not in staged]
         if plan:
             self._set_stage("save_file")
             self._section("执行转存")
@@ -895,6 +910,8 @@ class DramaTaskExecutor:
             self._set_stage("rename")
             self._section("重命名")
             self._rename_by_fids(saved_fids=saved_fids, plan=plan, dest_root_fid=dest_root_fid)
+            if batch and len(saved_fids) != len(plan):
+                raise RuntimeError('网盘未完整确认本批转存结果')
             limit = min(len(plan), len(saved_fids))
             for i in range(limit):
                 item = plan[i]

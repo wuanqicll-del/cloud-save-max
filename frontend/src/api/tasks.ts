@@ -9,8 +9,11 @@ import type {
   TaskSchedulerSetting,
 } from '@/types/tasks'
 
-export async function fetchTasks() {
-  const { data } = await http.get<TaskItem[]>('/tasks')
+export async function fetchTasks(options?: { signal: AbortSignal }) {
+  const { data } = await http.get<TaskItem[]>('/tasks', options && {
+    signal: options.signal,
+    headers: { 'X-Silent-Toast': '1' },
+  })
   return data
 }
 
@@ -95,6 +98,8 @@ export async function updateTaskSchedulerSetting(payload: Partial<TaskSchedulerS
 
 export async function previewShare(payload: {
   shareurl: string
+  aggregate?: boolean
+  primary_account_name?: string | null
   account_name?: string | null
   pdir_fid?: string | null
   max_items?: number

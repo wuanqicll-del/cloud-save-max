@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.openlist_setting import OpenListSetting
+from app.schemas.openlist_settings import AggregateDefaults
 
 
 def get_or_create_openlist_setting(db: Session) -> OpenListSetting:
@@ -15,10 +17,20 @@ def get_or_create_openlist_setting(db: Session) -> OpenListSetting:
     return item
 
 
+def load_aggregate_defaults(item: OpenListSetting) -> AggregateDefaults:
+    raw = item.aggregate_defaults_json
+    if raw:
+        try:
+            return AggregateDefaults.model_validate_json(raw)
+        except ValidationError:
+            pass
+    return AggregateDefaults()
+
+
 def load_openlist_config(item: OpenListSetting) -> dict[str, object]:
     url = str(getattr(item, "url", "") or "").strip() or None
     token = str(getattr(item, "token", "") or "").strip()
-    return {"url": url, "has_token": bool(token)}
+    return {"url": url, "has_token": bool(token), "aggregate_defaults": load_aggregate_defaults(item).model_dump()}
 
 
 def update_openlist_setting(db: Session, *, payload: dict[str, object]) -> OpenListSetting:
@@ -35,6 +47,13 @@ def update_openlist_setting(db: Session, *, payload: dict[str, object]) -> OpenL
             t = str(token).strip()
             if t:
                 item.token = t
+    if "aggregate_defaults" in payload:
+        defaults = payload["aggregate_defaults"]
+        if defaults is None:
+            item.aggregate_defaults_json = None
+        else:
+            changes = AggregateDefaults.model_validate(defaults).model_dump(exclude_unset=True)
+            merged = {**load_aggregate_defaults(item).model_dump(), **changes}
+            item.aggregate_defaults_json = AggregateDefaults.model_validate(merged).model_dump_json()
     db.flush()
     return item
-

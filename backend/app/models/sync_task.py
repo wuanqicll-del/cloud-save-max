@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Double, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -30,3 +30,15 @@ class SyncTask(Base):
 
     executions = relationship("SyncExecution", back_populates="sync_task", lazy="selectin", cascade="all, delete-orphan")
     snapshots = relationship("SyncFileSnapshot", back_populates="sync_task", lazy="selectin", cascade="all, delete-orphan")
+
+
+class SyncSourceCleanup(Base):
+    __tablename__ = 'sync_source_cleanup'
+    __table_args__ = (Index('ix_sync_source_cleanup_owner', 'owner_uid'),)
+
+    sync_uid: Mapped[str] = mapped_column(String(32), ForeignKey('sync_tasks.uid', ondelete='CASCADE'), primary_key=True)
+    rel_path: Mapped[str] = mapped_column(Text, primary_key=True)
+    owner_uid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    endpoints: Mapped[str] = mapped_column(Text, nullable=False)
+    size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    modified_at: Mapped[float] = mapped_column(Double, nullable=False)

@@ -15,30 +15,37 @@ _RE_NOISE_TOKEN = re.compile(
 _VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp", ".cas"}
 _ARCHIVE_EXTS = {".zip"}
 _MEDIA_EXTS = _VIDEO_EXTS | _ARCHIVE_EXTS
+_STANDARD = re.compile(r"(?<![A-Za-z0-9])S(\d{1,3})E(\d{1,4})(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _parse_size(size_str: str) -> int:
-    """解析文件大小字符串，返回字节数"""
-    size_str = str(size_str or "").strip().upper()
-    if not size_str:
-        return 0
-    match = re.match(r"([\d.]+)\s*(B|KB|MB|GB|TB)", size_str)
-    if not match:
-        return 0
-    num = float(match.group(1))
-    unit = match.group(2)
-    multipliers = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-    return int(num * multipliers.get(unit, 1))
+def standard_episode(name: str) -> tuple[int, int] | None:
+    match = _STANDARD.search(name)
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def file_date_allowed(timestamp, minimum):
+    if not minimum or timestamp is None:
+        return True
+    try:
+        if isinstance(timestamp, (int, float)) and timestamp > 0:
+            date = datetime.fromtimestamp(timestamp / 1000 if timestamp > 1e12 else timestamp).strftime('%Y-%m-%d')
+        else:
+            date = str(timestamp)[:10]
+        return date >= minimum
+    except Exception:
+        return True
 
 
 def _extract_episode(file_name: str, *, mr: Any = None) -> tuple[int | None, int | None]:
-    """从文件名提取季数和集数（必须使用重命名规则）"""
+    """Read an already numbered aggregate file or resolve the configured rule."""
     text = str(file_name or "").strip()
     if not text:
         return None, None
     # 没有重命名规则，直接返回
     if mr is None:
         return None, None
+    if getattr(mr, '_aggregate', False) and (key := standard_episode(text)):
+        return key
     resolved_pattern = str(getattr(mr, "_resolved_pattern", "") or "").strip()
     resolved_replace = str(getattr(mr, "_resolved_replace", "") or "").strip()
     if not resolved_pattern and not resolved_replace:
@@ -73,11 +80,12 @@ def check_consecutive_episodes(
     file_filter_is_any: bool = False,
     file_min_date: str = "",
     mr: Any = None,
-) -> tuple[bool, list[int]]:
+    episode_seasons: dict[int, int | None] | None = None,
+) -> tuple[bool, list[int], int]:
     """
     检查文件列表中从 next_episode 开始的连贯集数。
     
-    返回: (is_consecutive, episode_list)
+    Returns continuity, the contiguous prefix and the highest available episode.
     - is_consecutive: 是否连贯（从next_episode开始无间断）
     - episode_list: 连贯的集数列表
     """
@@ -85,8 +93,7 @@ def check_consecutive_episodes(
     filter_words_lower = [w.strip().lower() for w in (filter_words or []) if w.strip()]
     file_filter_lower = [w.strip().lower() for w in (file_filter_words or []) if w.strip()]
 
-    # 收集所有有效视频文件的集数
-    valid_episodes: set[int] = set()
+    eligible: list[str] = []
     
     for item in file_list:
         if not isinstance(item, dict):
@@ -125,24 +132,20 @@ def check_consecutive_episodes(
                 if not all(w in name_lower for w in file_filter_lower):
                     continue
 
-        # 检查文件时间过滤
-        if file_min_date:
-            file_ts = item.get("updated_at")
-            if file_ts is not None:
-                try:
-                    if isinstance(file_ts, (int, float)) and file_ts > 0:
-                        file_date = datetime.fromtimestamp(file_ts / 1000 if file_ts > 1e12 else file_ts).strftime("%Y-%m-%d")
-                    else:
-                        file_date = str(file_ts)[:10]
-                    if file_date < file_min_date:
-                        continue
-                except Exception:
-                    pass
+        if not file_date_allowed(item.get('updated_at'), file_min_date):
+            continue
 
-        # 提取集数
+        eligible.append(file_name)
+
+    if hasattr(mr, 'for_folder'):
+        mr = mr.for_folder(eligible)
+    valid_episodes: set[int] = set()
+    for file_name in eligible:
         season, episode = _extract_episode(file_name, mr=mr)
         if episode is not None and episode >= next_episode:
             valid_episodes.add(episode)
+            if episode_seasons is not None:
+                episode_seasons[episode] = season
 
     if not valid_episodes:
         return False, [], 0

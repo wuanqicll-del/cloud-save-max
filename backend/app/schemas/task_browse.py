@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 
 
 class SharePreviewIn(BaseModel):
+    aggregate: bool = False
+    primary_account_name: str | None = Field(default=None, max_length=128)
     shareurl: str = Field(min_length=1)
     account_name: str | None = Field(default=None, max_length=128)
     pdir_fid: str | None = None
@@ -15,7 +17,7 @@ class SharePreviewIn(BaseModel):
     replace: str | None = Field(default=None, max_length=255)
     savepath: str | None = Field(default=None, max_length=1024)
     ignore_extension: bool | None = None
-    min_size: str | None = Field(default=None, max_length=32)
+    min_size: str | None = Field(default=None, max_length=256)
     filter_words: str | None = Field(default=None, max_length=1024)
     file_filter: str | None = Field(default=None, max_length=1024)
     file_filter_mode: str | None = Field(default=None, max_length=8)
@@ -47,6 +49,7 @@ class SharePreviewItemOut(BaseModel):
     file_name: str | None = None
     file_name_re: str | None = None
     file_name_saved: str | None = None
+    skip_reason: str | None = None
     filtered_by_size: bool | None = None
     filtered_by_keyword: bool | None = None
     filtered_by_file_filter: bool | None = None

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import re
-
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 
@@ -9,60 +7,27 @@ from app.models.task_execution import TaskExecution
 DRAMA_NOTIFY_TITLE = "【智能追剧平台】"
 
 
-def _normalize_savepath(value: str) -> str:
-    s = str(value or "").strip()
-    if not s:
-        return "/"
-    if not s.startswith("/"):
-        s = "/" + s
-    return re.sub(r"/{2,}", "/", s)
-
-
-def extract_root_new_files(tree_summary: str | None) -> list[str]:
-    if not tree_summary:
-        return []
-    result: list[str] = []
-    for raw in str(tree_summary).splitlines():
-        if "->" not in raw:
-            continue
-        right = str(raw).split("->", 1)[1].strip()
-        if right:
-            result.append(right)
-    return result
-
-
-def format_root_file_tree(names: list[str]) -> str:
-    if not names:
-        return ""
-    if len(names) == 1:
-        return f"└── 🎞️{names[0]}"
-    lines: list[str] = []
-    for idx, name in enumerate(names):
-        prefix = "└── " if idx == len(names) - 1 else "├── "
-        lines.append(f"{prefix}🎞️{name}")
-    return "\n".join(lines)
+def aggregate_failure(taskname: str, stage: str, reason: str) -> str:
+    return f"❌ 聚合追剧《{taskname}》执行异常\n失败阶段：{stage}\n失败原因：{reason or '未知错误'}"
 
 
 def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]:
-    status = str(getattr(execution, "status", "") or "")
-    taskname = str(getattr(task, "taskname", "") or "")
-    message = str(getattr(execution, "message", "") or "").strip()
-
-    if status == "success":
-        names = extract_root_new_files(getattr(execution, "tree_summary", None))
-        if not names:
-            return "", False
-        savepath = _normalize_savepath(str(getattr(task, "savepath", "") or ""))
-        tree = format_root_file_tree(names)
-        section = f"✅《{taskname}》添加追更：\n{savepath}\n{tree}"
-        return section, True
-
-    if status == "skipped":
+    if execution.status == 'aborted':
         return "", False
-
-    if status == "failed":
-        text = message or "未知错误"
-        section = f"❌《{taskname}》执行失败：\n{text}"
-        return section, True
-
-    return "", False
+    lines = []
+    if execution.status == 'failed':
+        reason = str(execution.message or '').strip() or '未知错误'
+        if getattr(execution, 'stage', None) == 'aggregate':
+            lines.append(aggregate_failure(task.taskname, '转存', reason))
+        else:
+            lines.append(f'❌《{task.taskname}》执行失败：\n{reason}')
+    skips = getattr(execution, '_tmdb_skips', None)
+    if skips:
+        title = 'TMDB 对照' if lines else f'⚠️《{task.taskname}》TMDB 对照'
+        lines.append(f'{title}跳过 {sum(map(len, skips.values()))} 个文件：')
+        for reason, names in list(skips.items())[:5]:
+            sample = ' '.join(min(names).split())[:72]
+            lines.append(f'• {reason}（{len(names)} 个）：{sample}')
+        if len(skips) > 5:
+            lines.append(f'另有 {len(skips) - 5} 类原因，详见执行日志')
+    return '\n'.join(lines), bool(lines)

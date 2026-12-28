@@ -13,13 +13,14 @@ import {
   updateSyncTask,
 } from '@/api/syncTasks'
 import { fetchTasks } from '@/api/tasks'
+import AggregateSyncCard from '@/components/tasks/AggregateSyncCard.vue'
 import { fetchSyncPlugins } from '@/api/extensions'
 import { SYNC_RUN, SYNC_WRITE } from '@/constants/permissions'
 import { useIsMobile } from '@/composables/useIsMobile'
 import { useAuthStore } from '@/stores/auth'
 import { browseOpenList } from '@/api/openlist'
 import type { PathBrowseItem, PathBrowsePath } from '@/types/pathBrowse'
-import type { SyncExecutionItem, SyncMode, SyncTaskItem } from '@/types/syncTasks'
+import type { AggregateRole, SyncExecutionItem, SyncMode, SyncTaskItem } from '@/types/syncTasks'
 import type { TaskItem } from '@/types/tasks'
 import type { PluginItem } from '@/types/extensions'
 
@@ -31,7 +32,7 @@ const isMobile = useIsMobile()
 const loading = ref(false)
 const submitting = ref(false)
 const tasks = ref<SyncTaskItem[]>([])
-const executionsMap = ref(new Map<number, SyncExecutionItem[]>())
+const taskIndex = computed(() => new Map(tasks.value.map((task) => [task.id, task])))
 const dramaTasks = ref<TaskItem[]>([])
 const plugins = ref<PluginItem[]>([])
 
@@ -75,20 +76,26 @@ const filters = reactive({
   enabled: 'all',
 })
 
-const filteredTasks = computed(() =>
-  tasks.value
-    .filter((t) => {
-      const kw = String(filters.keyword || '').trim().toLowerCase()
-      if (!kw) return true
-      return [t.name, endpointText(t.source), endpointText(t.target)].some((v) => String(v || '').toLowerCase().includes(kw))
-    })
-    .filter((t) => {
-      if (filters.enabled === 'all') return true
-      if (filters.enabled === 'enabled') return Boolean(t.enabled)
-      if (filters.enabled === 'disabled') return !t.enabled
-      return true
-    }),
-)
+const keyword = computed(() => filters.keyword.trim().toLowerCase())
+const matchesName = (task: SyncTaskItem) => [task.name, endpointText(task.source), endpointText(task.target)]
+  .some((value) => value.toLowerCase().includes(keyword.value))
+const matchesEnabled = (enabled: boolean) => filters.enabled === 'all' || (filters.enabled === 'enabled') === enabled
+const ordinary = computed(() => tasks.value.filter((t) => !t.aggregate_roles?.length || !!t.drama_task_uids?.length))
+const filteredTasks = computed(() => ordinary.value.filter((t) => matchesEnabled(t.enabled) && matchesName(t)))
+const groups = computed(() => {
+  const result = new Map<number, { role: AggregateRole; steps: (SyncTaskItem | undefined)[] }>()
+  for (const task of tasks.value) {
+    for (const role of task.aggregate_roles || []) {
+      if (!result.has(role.task_id)) result.set(role.task_id, { role, steps: [undefined, undefined, undefined] })
+      result.get(role.task_id)!.steps[role.index] = task
+    }
+  }
+  return [...result.values()].filter(({ role, steps }) =>
+    matchesEnabled(role.enabled && !role.paused && steps.every((s) => s?.enabled)) &&
+    (role.name.toLowerCase().includes(keyword.value) || steps.some((s) => s && matchesName(s))))
+})
+const history = reactive({ visible: false, task: null as SyncTaskItem | null, rows: [] as SyncExecutionItem[] })
+const editingManaged = computed(() => drawer.editing && taskIndex.value.get(drawer.id)?.aggregate_roles?.some((r) => r.managed))
 
 const drawer = reactive({
   visible: false,
@@ -105,6 +112,7 @@ const drawer = reactive({
   addition: {} as Record<string, any>,
   overwrite: false,
   one_way_delete_extras: false,
+  delete_source_after_success: false,
   force_refresh: false,
   concurrency: 4,
   request_interval_seconds: 0,
@@ -367,9 +375,7 @@ function modeText(mode: string) {
 }
 
 function lastExecution(taskId: number) {
-  const list = executionsMap.value.get(taskId) || []
-  if (!list.length) return null
-  return [...list].sort((a, b) => Date.parse(String(b.started_at || '')) - Date.parse(String(a.started_at || '')))[0] || null
+  return taskIndex.value.get(taskId)?.latest_execution || null
 }
 
 function isDbRunning(taskId: number) {
@@ -396,30 +402,13 @@ function stopStatusPoll() {
   statusPollInFlight = false
 }
 
+const hasRunning = computed(() => tasks.value.some((t) => isDbRunning(t.id) || t.aggregate_roles?.some((r) => r.status === 'running')))
+let listVersion = 0
+let disposed = false
 async function refreshRunningStatuses() {
-  const ids = tasks.value.filter((t) => isDbRunning(t.id)).map((t) => t.id)
-  if (!ids.length) return
-  const results = await Promise.all(
-    ids.map(async (id) => {
-      try {
-        const exe = await fetchSyncExecutionLatest(id, { max_log_chars: 200 })
-        return { id, exe }
-      } catch {
-        return { id, exe: null as any }
-      }
-    }),
-  )
-
-  const next = new Map(executionsMap.value)
-  for (const { id, exe } of results) {
-    if (!exe) continue
-    const list = [...(next.get(id) || [])]
-    const idx = list.findIndex((x) => Number(x?.id) === Number(exe.id))
-    if (idx >= 0) list.splice(idx, 1, exe)
-    else list.unshift(exe)
-    next.set(id, list)
-  }
-  executionsMap.value = next
+  const version = ++listVersion
+  const rows = await fetchSyncTasks()
+  if (version === listVersion) tasks.value = rows
 }
 
 function startStatusPoll() {
@@ -445,31 +434,25 @@ function startStatusPoll() {
 
   const tick = async () => {
     if (statusPollInFlight) return schedule(Math.max(statusPollDelayMs, 3000))
-    if (!tasks.value.some((t) => isDbRunning(t.id))) return stopStatusPoll()
+    if (!hasRunning.value) return stopStatusPoll()
 
     statusPollInFlight = true
     const t0 = Date.now()
     try {
-      await refreshRunningStatuses()
+      await refreshRunningStatuses().catch(() => null)
     } finally {
       statusPollInFlight = false
     }
 
     const cost = Date.now() - t0
-    schedule(computeNextDelay(cost))
+    if (!disposed && hasRunning.value) schedule(computeNextDelay(cost))
   }
 
   schedule(runLogController ? 3000 : 1500)
 }
 
-watch(
-  () => tasks.value.map((t) => `${t.id}:${isDbRunning(t.id) ? '1' : '0'}`).join(','),
-  () => {
-    const hasRunning = tasks.value.some((t) => isDbRunning(t.id))
-    if (hasRunning) startStatusPoll()
-    else stopStatusPoll()
-  },
-)
+watch(hasRunning, (running) => running ? startStatusPoll() : stopStatusPoll())
+onBeforeUnmount(() => { disposed = true; ++listVersion; stopStatusPoll(); stopRunPoll() })
 
 async function stopTask(row: SyncTaskItem) {
   if (!isDbRunning(row.id) || isDbAborting(row.id)) return
@@ -490,33 +473,13 @@ async function confirmStopTask(row: SyncTaskItem) {
 async function loadData() {
   loading.value = true
   try {
-    const [data, taskRows, pluginRows] = await Promise.all([
-      fetchSyncTasks(),
+    const [, taskRows, pluginRows] = await Promise.all([
+      refreshRunningStatuses(),
       fetchTasks().catch(() => [] as TaskItem[]),
       fetchSyncPlugins().catch(() => [] as PluginItem[]),
     ])
-    tasks.value = data
-    dramaTasks.value = (taskRows || []).filter((t) => String(t.task_type || '') === 'drama')
+    dramaTasks.value = (taskRows || []).filter((t) => String(t.task_type || '') === 'drama' && !t.extra?.aggregate)
     plugins.value = pluginRows || []
-    const mapping = new Map<number, SyncExecutionItem[]>()
-    await Promise.all(
-      data.map(async (t) => {
-        try {
-          const rows = await fetchSyncExecutions(t.id)
-          mapping.set(t.id, rows || [])
-        } catch {
-          mapping.set(t.id, [])
-        }
-      }),
-    )
-    executionsMap.value = mapping
-    const hasRunning = data.some((t) => {
-      const list = mapping.get(t.id) || []
-      const exe = list.length ? [...list].sort((a, b) => Date.parse(String(b.started_at || '')) - Date.parse(String(a.started_at || '')))[0] : null
-      return Boolean(exe && String(exe.status || '') === 'running' && !exe.finished_at)
-    })
-    if (hasRunning) startStatusPoll()
-    else stopStatusPoll()
   } finally {
     loading.value = false
   }
@@ -537,6 +500,7 @@ function openCreate() {
   drawer.addition = {}
   drawer.overwrite = false
   drawer.one_way_delete_extras = false
+  drawer.delete_source_after_success = false
   drawer.force_refresh = true
   drawer.concurrency = 4
   drawer.request_interval_seconds = 1
@@ -559,6 +523,7 @@ function openEdit(row: SyncTaskItem) {
   drawer.addition = clone((row as any).addition || {})
   drawer.overwrite = Boolean(row.strategy?.overwrite)
   drawer.one_way_delete_extras = Boolean(row.strategy?.one_way_delete_extras)
+  drawer.delete_source_after_success = row.mode === 'one_way' && Boolean(row.strategy?.delete_source_after_success)
   drawer.force_refresh = Boolean(row.strategy?.force_refresh)
   drawer.concurrency = Number(row.strategy?.concurrency ?? 4) || 4
   drawer.request_interval_seconds = Number(row.strategy?.request_interval_seconds ?? 0) || 0
@@ -594,6 +559,11 @@ async function submitDrawer() {
     ElMessage.error('请输入任务名称')
     return
   }
+  const deleteSource = drawer.mode === 'one_way' && drawer.delete_source_after_success
+  if (deleteSource && drawer.one_way_delete_extras) {
+    ElMessage.warning('删除源文件与删除目标端多余文件不能同时启用')
+    return
+  }
   submitting.value = true
   try {
     const payload = {
@@ -607,6 +577,7 @@ async function submitDrawer() {
       strategy: {
         overwrite: Boolean(drawer.overwrite),
         one_way_delete_extras: Boolean(drawer.one_way_delete_extras),
+        delete_source_after_success: deleteSource,
         force_refresh: Boolean(drawer.force_refresh),
         concurrency: Number(drawer.concurrency) || 1,
         request_interval_seconds: Number(drawer.request_interval_seconds) || 0,
@@ -969,6 +940,26 @@ async function onRunLogDialogClosed() {
   await loadData().catch(() => null)
 }
 
+async function showHistory(row: SyncTaskItem) {
+  history.rows = await fetchSyncExecutions(row.id)
+  history.task = row
+  history.visible = true
+}
+
+async function inspectExecution(exe: SyncExecutionItem) {
+  if (!history.task) return
+  const row = history.task
+  history.visible = false
+  stopRunPoll()
+  resetRunFileStats()
+  Object.assign(runLogDialog, { visible: true, title: `执行日志：${row.name}`, syncTaskId: row.id,
+    executionId: exe.id, status: exe.status, stage: exe.stage || '', message: exe.message || '',
+    startedAt: exe.started_at, content: exe.run_log || '' })
+  applyStatsObject(exe.stats)
+  await loadExecutionFiles(row.id, exe.id)
+  if (exe.status === 'running' && runLogDialog.visible) startRunPoll(row.id)
+}
+
 async function runSync(row: SyncTaskItem) {
   if (isDbRunning(row.id)) {
     runLogDialog.visible = true
@@ -1170,6 +1161,12 @@ onMounted(loadData)
       </div>
     </div>
 
+    <AggregateSyncCard
+      v-for="group in groups" :key="group.role.task_id" :role="group.role" :steps="group.steps"
+      :can-run="canRun" :can-write="canWrite" :busy="anyTaskRunning()"
+      @edit="openEdit" @stop="confirmStopTask" @log="showHistory" @refresh="refreshRunningStatuses"
+    />
+    <el-empty v-if="!loading && !groups.length && !filteredTasks.length" description="暂无匹配的同步任务" />
     <div v-if="isMobile" style="display: flex; flex-direction: column; gap: 10px">
       <el-card v-for="row in filteredTasks" :key="row.id" shadow="never">
         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px">
@@ -1241,14 +1238,14 @@ onMounted(loadData)
 
         <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
           <el-button size="small" text bg :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="openEdit(row)">编辑</el-button>
-          <el-button size="small" text bg type="danger" :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="confirmDelete(row)">
+          <el-button v-if="!row.aggregate_roles?.length" size="small" text bg type="danger" :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="confirmDelete(row)">
             删除
           </el-button>
         </div>
       </el-card>
     </div>
 
-    <el-table v-else :data="filteredTasks" v-loading="loading" row-key="id" stripe>
+    <el-table v-else-if="filteredTasks.length" :data="filteredTasks" v-loading="loading" row-key="id" stripe>
       <el-table-column prop="name" label="名称" min-width="120" />
       <el-table-column label="启用" width="70">
         <template #default="{ row }">
@@ -1313,7 +1310,7 @@ onMounted(loadData)
               {{ isDbAborting(row.id) ? '停止中' : '停止' }}
             </el-button>
             <el-button size="small" :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="openEdit(row)">编辑</el-button>
-            <el-button size="small" type="danger" :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="confirmDelete(row)">
+            <el-button v-if="!row.aggregate_roles?.length" size="small" type="danger" :disabled="!canWrite || anyTaskRunning() || isDbRunning(row.id)" @click="confirmDelete(row)">
               删除
             </el-button>
           </div>
@@ -1321,16 +1318,25 @@ onMounted(loadData)
       </el-table-column>
     </el-table>
 
-    <el-drawer v-model="drawer.visible" :title="drawer.editing ? '编辑同步任务' : '新建同步任务'" :size="isMobile ? '100%' : '900px'">
+    <el-dialog v-model="history.visible" :title="`执行记录：${history.task?.name || ''}`" :width="dialogWidth" :fullscreen="isMobile">
+      <el-table :data="history.rows" max-height="60vh" size="small">
+        <el-table-column label="开始时间" min-width="132"><template #default="{ row }">{{ formatTs(row.started_at) }}</template></el-table-column>
+        <el-table-column label="状态" width="82"><template #default="{ row }">{{ row.status }}</template></el-table-column>
+        <el-table-column width="68"><template #default="{ row }"><el-button size="small" text type="primary" @click="inspectExecution(row)">日志</el-button></template></el-table-column>
+      </el-table>
+    </el-dialog>
+
+    <el-drawer v-model="drawer.visible" :title="editingManaged ? `编辑阶段：${drawer.name}` : drawer.editing ? '编辑同步任务' : '新建同步任务'" :size="isMobile ? '100%' : '900px'">
       <div style="display: flex; flex-direction: column; gap: 12px">
         <el-form label-position="top">
-          <el-form-item label="任务名称">
+          <el-alert v-if="editingManaged" type="info" :closable="false" title="中转目录由下载和上传共用。修改路径会覆盖本任务的默认值，可在聚合追剧中恢复。" />
+          <el-form-item v-if="!editingManaged" label="任务名称">
             <el-input v-model="drawer.name" placeholder="例如：媒体库同步" />
           </el-form-item>
-          <el-form-item label="启用">
+          <el-form-item v-if="!editingManaged" label="启用">
             <el-switch v-model="drawer.enabled" />
           </el-form-item>
-          <el-form-item label="模式">
+          <el-form-item v-if="!editingManaged" label="模式">
             <el-radio-group v-model="drawer.mode">
               <el-radio-button label="one_way">单向</el-radio-button>
               <el-radio-button label="two_way" disabled>双向</el-radio-button>
@@ -1339,7 +1345,7 @@ onMounted(loadData)
 
           <el-divider content-position="left">源端点</el-divider>
           <el-form-item label="类型">
-            <el-select v-model="drawer.sourceType" :style="{ width: isMobile ? '100%' : '180px' }">
+            <el-select v-model="drawer.sourceType" :disabled="editingManaged" :style="{ width: isMobile ? '100%' : '180px' }">
               <el-option label="OpenList" value="openlist" />
               <el-option label="本地" value="local" />
             </el-select>
@@ -1354,7 +1360,7 @@ onMounted(loadData)
 
           <el-divider content-position="left">目标端点</el-divider>
           <el-form-item label="类型">
-            <el-select v-model="drawer.targetType" :style="{ width: isMobile ? '100%' : '180px' }">
+            <el-select v-model="drawer.targetType" :disabled="editingManaged" :style="{ width: isMobile ? '100%' : '180px' }">
               <el-option label="OpenList" value="openlist" />
               <el-option label="本地" value="local" />
             </el-select>
@@ -1367,8 +1373,8 @@ onMounted(loadData)
             </el-input>
           </el-form-item>
 
-          <el-divider content-position="left">关联追剧任务</el-divider>
-          <el-form-item label="追剧任务">
+          <el-divider v-if="!editingManaged" content-position="left">关联追剧任务</el-divider>
+          <el-form-item v-if="!editingManaged" label="追剧任务">
             <template v-if="isMobile">
               <el-select v-model="drawer.dramaTaskUids" multiple filterable clearable style="width: 100%" placeholder="选择追剧任务">
                 <el-option v-for="t in dramaTasks" :key="t.task_uid" :label="t.taskname" :value="t.task_uid" :disabled="!t.enabled" />
@@ -1393,7 +1399,13 @@ onMounted(loadData)
             <el-switch v-model="drawer.overwrite" />
           </el-form-item>
           <el-form-item label="单向删除多余文件">
-            <el-switch v-model="drawer.one_way_delete_extras" />
+            <el-switch v-model="drawer.one_way_delete_extras" :disabled="drawer.mode === 'one_way' && drawer.delete_source_after_success && !drawer.one_way_delete_extras" />
+          </el-form-item>
+          <el-form-item v-if="drawer.mode === 'one_way'" label="传输成功后删除源文件">
+            <el-switch v-model="drawer.delete_source_after_success" :disabled="drawer.one_way_delete_extras && !drawer.delete_source_after_success" />
+            <div style="width: 100%; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5">
+              仅在复制成功且目标文件与源文件大小一致时删除源文件，不可撤销。不能与删除目标端多余文件同时启用。
+            </div>
           </el-form-item>
           <el-form-item label="强制刷新目录">
             <el-switch v-model="drawer.force_refresh" />
@@ -1523,7 +1535,7 @@ onMounted(loadData)
         </el-tag>
         <span style="color: var(--el-text-color-secondary)">阶段：{{ runLogDialog.stage || '-' }}</span>
         <span style="color: var(--el-text-color-secondary)">结果：{{ runLogDialog.message || '-' }}</span>
-        <el-button size="small" :disabled="runLogDialog.status !== 'running' || runLogDialog.stage === 'aborting'" @click="cancelRunTask">停止任务</el-button>
+        <el-button v-if="canRun && runLogDialog.status === 'running'" size="small" :disabled="runLogDialog.stage === 'aborting'" @click="cancelRunTask">停止任务</el-button>
       </div>
 
       <div :style="runStatsGridStyle">

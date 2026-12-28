@@ -25,6 +25,8 @@ from app.services.invalid_share_links import list_invalid_shareurls
 
 
 SOURCE_KEYS = ("cloudsaver", "pansou")
+AGGREGATE_DRAMA_SEARCH = "__aggregate_drama__"
+AGGREGATE_DRAMA_DRIVES = ("115", "quark")
 
 
 # 中文数字与“第”在标题里相当于分隔符，不视为“被包在别的词里”
@@ -465,10 +467,15 @@ class PanSouClient:
         self.server = server.rstrip("/")
         self.session = requests.Session()
 
-    def search(self, keyword: str, refresh: bool = False, *, drive_type: str | None = None) -> list[dict[str, Any]]:
+    def search(self, keyword: str, refresh: bool = False, *, drive_type: str | None = None, aggregate: bool = False) -> list[dict[str, Any]]:
         try:
             url = f"{self.server}/api/search"
             cloud_type = _pansou_cloud_type(drive_type)
+            aggregate_drives = ()
+            if drive_type == AGGREGATE_DRAMA_SEARCH:
+                aggregate_drives = AGGREGATE_DRAMA_DRIVES
+            elif aggregate and (drive := _normalize_drive_type(drive_type)) in AGGREGATE_DRAMA_DRIVES:
+                aggregate_drives = (drive,)
             params = {
                 "kw": keyword,
                 "cloud_types": [cloud_type]
@@ -477,11 +484,24 @@ class PanSouClient:
                 "res": "merge",
                 "refresh": bool(refresh),
             }
+            if aggregate_drives:
+                params["cloud_types"] = ",".join(aggregate_drives)
             res = self.session.get(url, params=params, timeout=EXTERNAL_TIMEOUT)
             data = res.json()
             if data.get("code") != 0:
                 return []
             merged = (data.get("data") or {}).get("merged_by_type") or {}
+            if aggregate_drives:
+                if not isinstance(merged, dict):
+                    return []
+                groups = (("115", "pan115", "cloud115") if drive == "115" else (drive,) for drive in aggregate_drives)
+                return self.format_search_results([
+                    item
+                    for keys in groups
+                    for key in keys
+                    if isinstance(merged.get(key), list)
+                    for item in merged[key]
+                ])
             items: Any = []
             if cloud_type:
                 keys: list[str] = [cloud_type, cloud_type.lower()]
@@ -690,6 +710,7 @@ def fetch_task_suggestions(
     *,
     filter_invalid: bool = True,
     drive_type: str | None = None,
+    aggregate: bool = False,
     search_filter: str = "",
     search_exclude: str = "",
     search_date_from: str = "",
@@ -701,6 +722,8 @@ def fetch_task_suggestions(
         return ([], False, None)
     deep = deep or 0
     dt_filter = _normalize_drive_type(drive_type)
+    aggregate_all = dt_filter == AGGREGATE_DRAMA_SEARCH
+    aggregate = aggregate or aggregate_all
     filter_keywords = [kw.strip().lower() for kw in str(search_filter or "").split("|") if kw.strip()]
     exclude_keywords = [kw.strip().lower() for kw in str(search_exclude or "").split("|") if kw.strip()]
     date_from = str(search_date_from or "").strip()
@@ -708,7 +731,7 @@ def fetch_task_suggestions(
     exclude_mode = str(search_exclude_mode or "any").strip().lower()  # all / any
 
     # 缓存查找
-    cache_key = f"{keyword}|{deep}|{dt_filter}|{search_filter}|{search_exclude}|{date_from}|{filter_mode}|{exclude_mode}"
+    cache_key = f"{keyword}|{deep}|{dt_filter}|{search_filter}|{search_exclude}|{date_from}|{filter_mode}|{exclude_mode}|{aggregate}"
     _update_search_cache_ttl()
     with _search_cache_lock:
         cached = _search_cache.get(cache_key)
@@ -759,7 +782,7 @@ def fetch_task_suggestions(
             if not server:
                 return []
             ps = PanSouClient(server)
-            return ps.search(keyword.lower(), refresh=deep == 1, drive_type=dt_filter)
+            return ps.search(keyword.lower(), refresh=deep == 1, drive_type=dt_filter, aggregate=aggregate)
         except Exception:
             return []
 
@@ -828,7 +851,11 @@ def fetch_task_suggestions(
     enabled_drive_types = {x for x in enabled_drive_types if x}
     if not enabled_drive_types:
         return ([], token_updated, "没有可用的网盘账号（enabled=true 且 runtime_status=active），已隐藏不支持的资源")
-    if dt_filter and dt_filter not in enabled_drive_types:
+    if aggregate_all:
+        enabled_drive_types.intersection_update(AGGREGATE_DRAMA_DRIVES)
+        if not enabled_drive_types:
+            return ([], token_updated, "没有可用的 115 或夸克网盘账号")
+    elif dt_filter and dt_filter not in enabled_drive_types:
         return ([], token_updated, f"指定网盘类型没有可用账号：{dt_filter}")
 
     filtered: list[dict[str, Any]] = []
@@ -842,7 +869,7 @@ def fetch_task_suggestions(
         if not dt or str(dt) not in enabled_drive_types:
             removed_by_accounts += 1
             continue
-        if dt_filter and str(dt) != dt_filter:
+        if dt_filter and not aggregate_all and str(dt) != dt_filter:
             removed_by_drive_type += 1
             continue
         name = item.get("taskname") if item.get("taskname") else item.get("content", "")
@@ -853,7 +880,9 @@ def fetch_task_suggestions(
     msg_parts: list[str] = []
     if keyword_removed:
         msg_parts.append(f"已过滤不含关键词：{keyword_removed} 条")
-    if dt_filter:
+    if aggregate_all:
+        msg_parts.append("已限定网盘类型：115、夸克")
+    elif dt_filter:
         msg_parts.append(f"已限定网盘类型：{dt_filter}")
     elif removed_by_accounts:
         msg_parts.append(f"已按可用网盘账号过滤：{', '.join(sorted(enabled_drive_types))}")

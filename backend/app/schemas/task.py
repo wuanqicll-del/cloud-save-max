@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 class TaskBase(BaseModel):
     task_type: str = Field(default="generic", max_length=32)
     taskname: str = Field(min_length=1, max_length=255)
-    shareurl: str = Field(min_length=1)
+    shareurl: str
     savepath: str = Field(min_length=1, max_length=255)
     sync_task_uids: list[str] | None = None
     pattern: str | None = Field(default=None, max_length=255)
@@ -90,6 +90,7 @@ class TaskOut(BaseModel):
     tmdb_status: str | None = None
     tmdb_is_ended: bool | None = None
     drama_update_progress: DramaUpdateProgressOut | None = None
+    aggregate_progress: dict[str, Any] | None = None
     enabled: bool
     addition: dict[str, Any] = {}
     extra: dict[str, Any] = {}

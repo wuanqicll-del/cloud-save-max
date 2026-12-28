@@ -324,7 +324,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         ).json()
         return response
 
-    def query_task(self, task_id: str) -> Dict:
+    def query_task(self, task_id: str, *, poll_once: bool = False, timeout=None) -> Dict:
         """查询任务状态"""
         import time
         import random
@@ -342,11 +342,11 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 "__dt": int(random.uniform(1, 5) * 60 * 1000),
                 "__t": datetime.now().timestamp(),
             }
-            response = self._send_request("GET", url, params=querystring).json()
+            response = self._send_request("GET", url, params=querystring, timeout=timeout).json()
             if response["status"] != 200:
                 logger.warning("查询任务状态失败：%s", response)
                 return response
-            if response["data"]["status"] == 2:
+            if poll_once or response["data"]["status"] == 2:
                 break
             else:
                 if retry_index == 0:
@@ -526,7 +526,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         ).json()
         return response
 
-    def unarchive(self, fid, to_pdir_fid):
+    def unarchive(self, fid, to_pdir_fid, *, timeout=None):
         url = f"{self.BASE_URL}/1/clouddrive/archive/unarchive"
         querystring = {"uc_param_str": "", "fr": "pc", "pr": "ucpro"}
         payload = {
@@ -538,7 +538,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             "select_mode": 0,
         }
         response = self._send_request(
-            "POST", url, json=payload, params=querystring
+            "POST", url, json=payload, params=querystring, timeout=timeout
         ).json()
         return response
 

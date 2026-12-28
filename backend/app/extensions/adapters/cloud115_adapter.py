@@ -23,6 +23,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
     DRIVE_TYPE = "115"
     DRIVE_NAME = "115 网盘"
+    PAGE_SIZE = 200
     CONFIG_FORMAT = "raw"
     default_config = {
         "cookie": "",
@@ -234,6 +235,21 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         except Exception as e:
             return {"status": 500, "code": 1, "message": f"网络异常: {e}"}
 
+    @staticmethod
+    def _next_offset(metadata, items, offset, seen_pages):
+        # 115 may lower the requested limit or clamp an out-of-range offset to the last page.
+        page = tuple((item.get('fid'), item.get('cid')) for item in items)
+        if int(metadata.get('offset', offset)) != offset or page in seen_pages:
+            raise RuntimeError('115 目录分页未前进')
+        seen_pages.add(page)
+        next_offset = offset + len(items)
+        total = metadata.get('count')
+        if total is not None:
+            return next_offset if next_offset < int(total) else None
+        if metadata.get('limit') and len(items) < int(metadata['limit']):
+            return None
+        return next_offset
+
     def get_detail(
         self,
         pwd_id: str,
@@ -262,12 +278,12 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
 
         list_merge = []
         offset = 0
-        limit = 50
+        seen_pages = set()
 
         while True:
             url = (
                 f"{self.WEB_URL}/webapi/share/snap"
-                f"?share_code={share_code}&offset={offset}&limit={limit}"
+                f"?share_code={share_code}&offset={offset}&limit={self.PAGE_SIZE}"
                 f"&asc=0&cid={cid}&receive_code={receive_code}&format=json"
             )
             try:
@@ -282,11 +298,11 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 file_list = data.get("data", {}).get("list", [])
                 if not file_list:
                     break
+                offset = self._next_offset(data['data'], file_list, offset, seen_pages)
                 for item in file_list:
                     list_merge.append(self._convert_share_item(item))
-                if len(file_list) < limit:
+                if offset is None:
                     break
-                offset += limit
             except Exception as e:
                 return {
                     "code": 1,
@@ -324,11 +340,11 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             next_queue = []
             for current_cid, current_path in queue:
                 offset = 0
-                limit = 50
+                seen_pages = set()
                 while True:
                     url = (
                         f"{self.WEB_URL}/webapi/share/snap"
-                        f"?share_code={share_code}&offset={offset}&limit={limit}"
+                        f"?share_code={share_code}&offset={offset}&limit={self.PAGE_SIZE}"
                         f"&asc=0&cid={current_cid}"
                         f"&receive_code={receive_code}&format=json"
                     )
@@ -340,6 +356,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         file_list = data.get("data", {}).get("list", [])
                         if not file_list:
                             break
+                        offset = self._next_offset(data['data'], file_list, offset, seen_pages)
                         for item in file_list:
                             is_dir = "fid" not in item
                             if not is_dir:
@@ -352,9 +369,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                             if item_cid == target_cid:
                                 return new_path
                             next_queue.append((item_cid, new_path))
-                        if len(file_list) < limit:
+                        if offset is None:
                             break
-                        offset += limit
                     except Exception:
                         break
             if not next_queue:
@@ -374,8 +390,8 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出用户网盘目录内容"""
         list_merge = []
+        seen_pages = set()
         offset = 0
-        limit = 50
 
         while True:
             params = {
@@ -385,7 +401,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 "asc": 1,
                 "offset": offset,
                 "show_dir": 1,
-                "limit": limit,
+                "limit": self.PAGE_SIZE,
                 "type": 0,
                 "format": "json",
                 "star": 0,
@@ -413,15 +429,15 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 file_list = data.get("data", [])
                 if not file_list:
                     break
+                offset = self._next_offset(data, file_list, offset, seen_pages)
                 for item in file_list:
                     list_merge.append(self._convert_dir_item(item))
                 # max_items 限量：达到上限后提前终止分页
                 if max_items > 0 and len(list_merge) >= max_items:
                     list_merge = list_merge[:max_items]
                     break
-                if len(file_list) < limit:
+                if offset is None:
                     break
-                offset += limit
             except Exception as e:
                 return {
                     "code": 1,

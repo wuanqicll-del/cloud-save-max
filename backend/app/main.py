@@ -71,6 +71,8 @@ def create_app() -> FastAPI:
                 ensure_permissions_and_roles(db)
                 abort_running_sync_executions_on_startup(db)
                 release_all_sync_task_locks_on_startup(db)
+                from app.services.aggregate_sync import recover_interrupted
+                recover_interrupted(db)
                 db.commit()
         except Exception as e:
             logger.warning("权限初始化失败: %s", e, exc_info=True)

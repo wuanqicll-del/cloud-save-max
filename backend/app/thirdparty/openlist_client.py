@@ -654,8 +654,9 @@ class OpenListClient:
             allow_retry=False,
         )
 
-    def fs_remove(self, dir_path: str, names: Iterable[str]) -> dict[str, Any]:
-        return self.request_json("POST", "/api/fs/remove", json={"dir": dir_path, "names": list(names)})
+    def fs_remove(self, dir_path: str, names: Iterable[str], *, allow_retry: bool = True) -> dict[str, Any]:
+        return self.request_json("POST", "/api/fs/remove", json={"dir": dir_path, "names": list(names)},
+                                 allow_retry=allow_retry)
 
     def fs_remove_empty_directory(self, src_dir: str) -> dict[str, Any]:
         return self.request_json("POST", "/api/fs/remove_empty_directory", json={"src_dir": src_dir})
