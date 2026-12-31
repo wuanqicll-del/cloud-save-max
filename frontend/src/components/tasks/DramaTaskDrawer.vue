@@ -376,7 +376,6 @@ const sharePicker = reactive({
   items: [] as SharePreviewItem[],
   sharerName: '' as string,
   isPreferredSharer: false,
-  // Set when the backend blocks the currently opened directory (or cannot resolve a year for it).
   folderBlockReason: '' as string,
 })
 
@@ -671,13 +670,28 @@ async function runTmdbLinkSearch() {
   }
 }
 
-// 取“最新一季第一集的播出日”：优先集表，其次该季首播，最后整剧首播。
-function latestSeasonAirDate(detail: any): string {
+// Only the general date filters may fall back to older seasons or the series premiere.
+function latestSeasonAirDate(detail: any, premiereOnly = false): string {
   const seasonsFull = Array.isArray(detail?.seasons_full) ? detail.seasons_full : []
   const seasonsRaw = Array.isArray(detail?.seasons) ? detail.seasons : []
   const byNewestSeason = (list: any[]) => list
     .filter((s: any) => s && typeof s === 'object' && Number(s.season_number) > 0)
     .sort((a: any, b: any) => Number(b.season_number) - Number(a.season_number))
+  if (premiereOnly) {
+    // A failed season fetch can leave the newest season only in the summary.
+    const seasons = byNewestSeason([...seasonsRaw, ...seasonsFull])
+    const latest = Number(seasons[0]?.season_number)
+    const current = seasons.filter(s => Number(s.season_number) === latest)
+    const full = current.find(s => Array.isArray(s.episodes))
+    const first = full?.episodes.find((ep: any) => Number(ep?.episode_number) === 1)
+    for (const entry of [...current, first]) {
+      const date = String(entry?.air_date || '').trim()
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+      const parsed = new Date(date)
+      if (Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(date)) return date
+    }
+    return ''
+  }
   for (const season of byNewestSeason(seasonsFull)) {
     const episodes = Array.isArray(season.episodes) ? [...season.episodes] : []
     episodes.sort((a: any, b: any) => Number(a?.episode_number || 0) - Number(b?.episode_number || 0))
@@ -693,118 +707,34 @@ function latestSeasonAirDate(detail: any): string {
   return String(detail?.first_air_date || '').trim()
 }
 
-function localToday(): string {
-  const d = new Date()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${d.getFullYear()}-${month}-${day}`
-}
-
-function airedDate(value: any, today: string): string {
-  const raw = String(value || '').trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return ''
-  // Reject calendar-invalid dates (e.g. 2025-02-30) so they never reach the backend.
-  const [year, month, day] = raw.split('-').map((x) => Number(x))
-  const parsed = new Date(year, month - 1, day)
-  if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return ''
-  return raw <= today ? raw : ''
-}
-
-// Year of the newest *aired* episode of the newest regular season (season 0 = specials ignored).
-// Falls back to regular seasons' air_date, never to the show's first_air_date (that is the series debut year).
-function tmdbLatestAiredYear(detail: any): string {
-  const today = localToday()
-  const candidates: Array<{ season: number; episode: number; date: string }> = []
-  const seasonsFull = Array.isArray(detail?.seasons_full) ? detail.seasons_full : []
-  for (const season of seasonsFull) {
-    if (!season || typeof season !== 'object') continue
-    const seasonNumber = Number(season.season_number) || 0
-    if (seasonNumber <= 0) continue
-    const episodes = Array.isArray(season.episodes) ? season.episodes : []
-    for (const ep of episodes) {
-      if (!ep || typeof ep !== 'object') continue
-      const episodeNumber = Number(ep.episode_number) || 0
-      if (episodeNumber <= 0) continue
-      const date = airedDate(ep.air_date, today)
-      if (!date) continue
-      candidates.push({ season: seasonNumber, episode: episodeNumber, date })
-    }
-  }
-  const last = detail?.last_episode_to_air
-  if (last && typeof last === 'object') {
-    const seasonNumber = Number(last.season_number) || 0
-    const episodeNumber = Number(last.episode_number) || 0
-    const date = airedDate(last.air_date, today)
-    if (seasonNumber > 0 && episodeNumber > 0 && date) candidates.push({ season: seasonNumber, episode: episodeNumber, date })
-  }
-  if (candidates.length) {
-    candidates.sort((a, b) => b.season - a.season || b.episode - a.episode || b.date.localeCompare(a.date))
-    return candidates[0].date.slice(0, 4)
-  }
-
-  const seasonsRaw = Array.isArray(detail?.seasons) ? detail.seasons : []
-  const airedSeasons = seasonsRaw
-    .filter((s: any) => s && typeof s === 'object' && (Number(s.season_number) || 0) > 0)
-    .map((s: any) => ({ season: Number(s.season_number) || 0, date: airedDate(s.air_date, today) }))
-    .filter((s: any) => s.date)
-    .sort((a: any, b: any) => b.season - a.season)
-  return airedSeasons.length ? airedSeasons[0].date.slice(0, 4) : ''
-}
-
-// Preview must never send a partial or out-of-contract year: only a 19xx/20xx value is forwarded,
-// and only while the switch is on (an off switch restores the unfiltered behaviour).
-function previewYearValue(): string | null {
-  const add: any = state.addition || {}
-  if (add.year_filter_enabled === false) return null
-  const year = String(add.filter_year ?? '').trim()
-  return /^(?:19|20)\d{2}$/.test(year) ? year : null
-}
-
-// Only fills an empty target year: a manual or already-resolved value is never overwritten, and a
-// late async response must still match the current TMDB link and an open drawer.
-function fillFilterYearFromDetail(detail: any, tmdbId: number, mediaType: string) {
-  if (!props.modelValue) return
-  if (String(mediaType || '').toLowerCase() !== 'tv') return
-  if (Number(state.tmdb_id) !== Number(tmdbId)) return
-  if (String(state.tmdb_media_type || '').toLowerCase() !== 'tv') return
-  const add: any = state.addition || {}
-  if (add.year_filter_enabled === false) return
-  if (String(add.filter_year ?? '').trim()) return
-  const year = tmdbLatestAiredYear(detail)
-  if (!year) return
-  add.filter_year = year
-  ElMessage.success(`已按 TMDB 最新已播集填充目标年份：${year}`)
-}
-
-async function fillFilterYearForLinkedTask(id: number) {
-  try {
-    const res: any = await fetchTMDBDetail('tv', id)
-    fillFilterYearFromDetail(res?.data || {}, id, 'tv')
-  } catch {
-    return
-  }
-}
-
 // 只填空字段：已有值（含执行期“自动更新文件时间过滤”写入的值）一律不覆盖，等于只设置一次。
 function applyTmdbAirDates(detail: any) {
   const date = latestSeasonAirDate(detail)
-  if (!date) return
   const add: any = state.addition || {}
   const filled: string[] = []
-  if (!String(add.search_date_from || '').trim()) {
+  if (date && !String(add.search_date_from || '').trim()) {
     add.search_date_from = date
     filled.push('搜索起始日期')
   }
-  if (!String(add.file_min_date || '').trim()) {
+  if (date && !String(add.file_min_date || '').trim()) {
     add.file_min_date = date
     filled.push('文件时间过滤')
   }
-  if (!String(add.dir_min_date || '').trim()) {
+  if (date && !String(add.dir_min_date || '').trim()) {
     add.dir_min_date = date
     filled.push('文件夹时间过滤')
   }
+  let displayDate = date
+  if (!String(add.filename_min_date || '').trim() && categoryFromTmdb('tv', detail) === '综艺') {
+    const premiere = latestSeasonAirDate(detail, true)
+    if (premiere) {
+      add.filename_min_date = premiere
+      if (!filled.length) displayDate = premiere
+      filled.push(premiere === displayDate ? '文件名日期过滤' : `文件名日期过滤（${premiere}）`)
+    }
+  }
   if (filled.length > 0) {
-    ElMessage.success(`已按 TMDB 播出时间（${date}）填充：${filled.join('、')}`)
+    ElMessage.success(`已按 TMDB 播出时间（${displayDate}）填充：${filled.join('、')}`)
   }
 }
 
@@ -816,7 +746,6 @@ async function applyTmdbAirDatesForPreset(id: number) {
     if (Number(state.tmdb_id) !== id || !props.modelValue) return
     const detail = res?.data || {}
     applyTmdbAirDates(detail)
-    fillFilterYearFromDetail(detail, id, 'tv')
     await selectDefaultTemplate(id, detail, selection)
   } catch {
     return
@@ -848,7 +777,6 @@ async function confirmTmdbLink() {
       }
     }
     applyTmdbAirDates(detail)
-    fillFilterYearFromDetail(detail, id, linkedType)
     await selectDefaultTemplate(id, detail, selection)
   }
   tmdbLink.visible = false
@@ -1608,10 +1536,6 @@ function syncState() {
     state.addition = clone(props.task.addition || {})
     // 命名模式默认“按规则命名”（空值），显式写回以便单选按钮默认选中
     ;(state.addition as any).rename_mode = (state.addition as any).rename_mode === 'tmdb_rename' ? 'tmdb_rename' : ''
-    // Year filter defaults to on; only an explicit false turns it off.
-    ;(state.addition as any).year_filter_enabled = (state.addition as any).year_filter_enabled !== false
-    const storedYear = String((state.addition as any).filter_year ?? '').trim()
-    ;(state.addition as any).filter_year = /^\d{4}$/.test(storedYear) ? storedYear : ''
     state.extra = clone(props.task.extra || {})
   } else {
     state.taskname = String(props.presetTaskname || '').trim()
@@ -1625,7 +1549,7 @@ function syncState() {
     state.ignore_extension = true
     state.tmdb_id = props.presetTmdb?.tmdb_id ?? null
     state.tmdb_media_type = props.presetTmdb?.tmdb_media_type ?? null
-    state.addition = { auto_update_file_min_date: '1', rename_mode: '', year_filter_enabled: true, filter_year: '' }
+    state.addition = { auto_update_file_min_date: '1', rename_mode: '' }
     if (String(state.tmdb_media_type || '').toLowerCase() === 'tv' && Number(state.tmdb_id) > 0) {
       void applyTmdbAirDatesForPreset(Number(state.tmdb_id))
     }
@@ -1651,10 +1575,6 @@ function syncState() {
   if ((state.addition as any).rename_mode !== 'tmdb_rename') {
     ;(state.addition as any).rename_mode = ''
   }
-  // Non-boolean / missing values fall back to the enabled default; an explicit false is kept.
-  ;(state.addition as any).year_filter_enabled = (state.addition as any).year_filter_enabled !== false
-  const normalizedYear = String((state.addition as any).filter_year ?? '').trim()
-  ;(state.addition as any).filter_year = /^\d{4}$/.test(normalizedYear) ? normalizedYear : ''
   for (const plugin of props.plugins) {
     const key = plugin.plugin_key
     const defaultCfg = clone(plugin.default_task_config || {})
@@ -1717,18 +1637,6 @@ watch(
       const mt = String(state.tmdb_media_type || '').toLowerCase()
       if (id > 0 && mt === 'tv') {
         applyRunweekFromTmdbUpdateWeekdays(id, 'tv')
-      }
-    }
-    // Fill the target year once for an already-linked TMDB drama whose task has no year yet.
-    // A disabled year filter must not trigger an extra TMDB request.
-    if (
-      isEditing.value &&
-      (state.addition as any)?.year_filter_enabled !== false &&
-      Number(state.tmdb_id) > 0 &&
-      String(state.tmdb_media_type || '').toLowerCase() === 'tv'
-    ) {
-      if (!String((state.addition as any)?.filter_year ?? '').trim()) {
-        void fillFilterYearForLinkedTask(Number(state.tmdb_id))
       }
     }
   },
@@ -1857,17 +1765,6 @@ function validateBeforeSubmit() {
   if (error) {
     ElMessage.warning(error)
     return false
-  }
-  const filterYear = String((state.addition as any).filter_year ?? '').trim()
-  if (filterYear) {
-    const yearNumber = Number(filterYear)
-    if (!/^\d{4}$/.test(filterYear) || yearNumber < 1900 || yearNumber > 2099) {
-      ElMessageBox.alert('年份筛选的目标年份必须留空，或填写 1900–2099 的四位年份', '提示', {
-        type: 'warning',
-        confirmButtonText: '知道了',
-      })
-      return false
-    }
   }
   return true
 }
@@ -2160,12 +2057,10 @@ async function refreshSharePicker(pdir_fid: string | null) {
       tmdb_id: state.tmdb_id ?? undefined,
       tmdb_media_type: state.tmdb_media_type || undefined,
       rename_mode: (state.addition as any)?.rename_mode || undefined,
-      year_filter_enabled: (state.addition as any)?.year_filter_enabled !== false,
-      filter_year: previewYearValue(),
       task_uid: props.task?.task_uid || undefined,
     })
     sharePicker.pdir_fid = data.pdir_fid || null
-    sharePicker.folderBlockReason = String(data.year_filter_reason || data.folder_filter_reason || '').trim()
+    sharePicker.folderBlockReason = String(data.folder_filter_reason || '').trim()
     sharePicker.items = data.items || []
     if (data.share_author_name && (!state.aggregate || isQuark)) {
       sharePicker.sharerName = data.share_author_name
@@ -2180,10 +2075,6 @@ function enterShareDir(item: SharePreviewItem) {
   if (!item.is_dir) return
   if (item.filtered_by_folder) {
     ElMessage.warning(item.filtered_by_folder)
-    return
-  }
-  if (item.filtered_by_year) {
-    ElMessage.warning('该文件夹年份与目标年份不符，已按年份过滤，无法进入')
     return
   }
   sharePicker.stack.push({ name: item.name, pdir_fid: item.fid })
@@ -2394,8 +2285,6 @@ function applyTemplate(id: number | null) {
   if (config.folder_filter_mode !== undefined) state.addition.folder_filter_mode = config.folder_filter_mode
   if (config.folder_exclude_mode !== undefined) state.addition.folder_exclude_mode = config.folder_exclude_mode
   if (config.file_filter_mode !== undefined) state.addition.file_filter_mode = config.file_filter_mode
-  // Templates only carry the year-filter switch (never a per-drama year).
-  if (config.year_filter_enabled !== undefined) state.addition.year_filter_enabled = config.year_filter_enabled !== false
   // 关键词过滤：如果有关联预设，选中预设并填充关键词
   if (config.filter_rule_name) {
     state.addition.filter_rule_name = config.filter_rule_name
@@ -2460,8 +2349,6 @@ async function submitSaveTemplate() {
   if (state.addition.folder_filter_mode) config.folder_filter_mode = state.addition.folder_filter_mode
   if (state.addition.folder_exclude_mode) config.folder_exclude_mode = state.addition.folder_exclude_mode
   if (state.addition.file_filter_mode) config.file_filter_mode = state.addition.file_filter_mode
-  // Templates only carry the year-filter switch (never a per-drama year).
-  config.year_filter_enabled = state.addition.year_filter_enabled !== false
   try {
     await createTaskTemplate({ name: saveTemplateName.value.trim(), config })
     ElMessage.success('模板已保存')
@@ -2692,20 +2579,6 @@ async function submitSaveTemplate() {
         <el-form-item label="文件名日期过滤">
           <el-date-picker v-model="state.addition.filename_min_date" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日期，留空不启用" style="width: 100%" clearable :editable="false" />
           <div class="drawer-form__hint">仅识别文件名开头的四位年份日期，如 20261029、2026-10-29。早于所选日期时跳过，无法识别时保留。</div>
-        </el-form-item>
-        <el-form-item label="年份筛选">
-          <el-switch v-model="state.addition.year_filter_enabled" active-text="开启" inactive-text="关闭" />
-          <el-input
-            v-model="state.addition.filter_year"
-            placeholder="目标年份，如 2026（可留空）"
-            maxlength="4"
-            style="margin-top: 6px"
-            clearable
-          />
-          <div class="drawer-form__hint">
-            对文件和文件夹都生效：名称中没有年份的放行，只放行目标年份（1900–2099，可手动修改），其他年份或多个不同年份排除；
-            取不到年份时暂不筛选。关闭开关仅停止筛选，已填年份会保留。
-          </div>
         </el-form-item>
       </div>
 
@@ -3118,9 +2991,7 @@ async function submitSaveTemplate() {
         </el-table-column>
         <el-table-column label="正则处理" min-width="200" sortable :sort-method="sortFileNameRe" show-overflow-tooltip>
           <template #default="{ row }">
-            <!-- Year mismatch wins over rename notes: the item is excluded regardless of naming result. -->
-            <span v-if="row.filtered_by_year" style="color: var(--el-color-danger)">× 年份与目标年份不符</span>
-            <span v-else-if="row.skip_reason || row.file_name_saved" style="color: var(--el-color-danger)">× {{ row.skip_reason || '目标目录已存在' }}{{ row.file_name_saved ? `：${row.file_name_saved}` : '' }}</span>
+            <span v-if="row.skip_reason || row.file_name_saved" style="color: var(--el-color-danger)">× {{ row.skip_reason || '目标目录已存在' }}{{ row.file_name_saved ? `：${row.file_name_saved}` : '' }}</span>
             <span v-else-if="row.file_name_re" style="color: var(--el-color-success)">
               {{ row.file_name_re }}
               <span v-if="row.rename_note" style="color: var(--el-color-warning)">（{{ row.rename_note }}）</span>

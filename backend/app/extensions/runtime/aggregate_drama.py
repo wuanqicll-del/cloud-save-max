@@ -22,7 +22,6 @@ class _Batch:
     def __init__(self, db, task, state, log, manager, progress):
         self.db, self.task, self.state, self.log = db, task, state, log
         self.manager = manager
-        self.progress = progress
         self.goal = state.get('transfer_goal')
         self.extra = json.loads(task.extra_json)
         self.extra.pop('_aggregate_pending', None)
@@ -71,9 +70,6 @@ class _Batch:
         row = aggregate_sync.primary_snapshot(self.db, self.task, self._primary_adapter())
         self.primary_files = json.loads(row.files_json)
         self._progress(row.saved_latest_season, row.saved_latest_episode)
-        if self.progress.reached(self.snapshot.saved_latest_season, self.snapshot.saved_latest_episode):
-            from app.extensions.runtime.task_executor import update_file_min_date
-            update_file_min_date(self.db, self.task, row, self.log.line, self.progress)
 
     def prepare(self, leg, adapter, data):
         if adapter.DRIVE_TYPE != self.drive or adapter.account_name != leg.account_name:
@@ -100,6 +96,13 @@ class _Batch:
         # A restart between the cloud write and its acknowledgement must not lose this batch.
         self.state['transfer_goal'] = self.goal
         self.state['intent'] = {'drive': self.drive, 'names': [item.target_name for item in plan]}
+        if self.goal and self.goal['next'] + len(plan) - 1 == self.goal['last']:
+            # Keep the original share date when a partial retry reuses the staged final episode.
+            last = plan[-1]
+            previous = self.state.get('last_source') or {}
+            if last.fid_token or previous.get('name') != last.target_name:
+                self.state['last_source'] = dict(season=self.goal['season'], episode=self.goal['last'],
+                                                 name=last.target_name, day=last.source_day)
         archives = [item.target_name for item in plan if Auto_unarchive.is_archive(item.origin_name)
                     or Auto_unarchive.is_archive(item.target_name)]
         if archives:

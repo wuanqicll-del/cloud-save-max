@@ -14,7 +14,7 @@ from app.core.settings import settings
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.retry_utils import RetryResult, is_transient_error, retry_call, summarize_payload
 from app.services.drama_filters import (
-    ShareDirectoryCache, ShareFilters, is_dir as _is_dir, item_fid as _get_fid, item_name as _get_name, source_item,
+    ShareDirectoryCache, ShareFilters, beijing_file_date, is_dir as _is_dir, item_fid as _get_fid, item_name as _get_name, source_item,
 )
 from app.services.drama_share_consecutive import EpisodePlanner, Selection
 from app.services.drama_update_progress import AiredProgress
@@ -73,6 +73,7 @@ class DramaPlanItem:
     fid_token: str | None
     origin_name: str
     target_name: str
+    source_day: str
 
 
 class DramaTaskExecutor:
@@ -85,6 +86,7 @@ class DramaTaskExecutor:
         self.task_data = task_data
         self.log = log
         self.transfer_count = 0
+        self.source_days: dict[str, str] = {}
 
     def _set_stage(self, stage: str | None) -> None:
         if self.log:
@@ -419,6 +421,7 @@ class DramaTaskExecutor:
         for item in choice.files:
             fid, name, target = item['fid'], item['file_name'], item['file_name_re']
             token = None
+            current = item
             if target not in staged:
                 raw = fresh.get(fid)
                 if raw is None:
@@ -429,7 +432,7 @@ class DramaTaskExecutor:
                 token = _get_fid_token(raw)
                 if not token or not token.strip():
                     raise RuntimeError(f'刷新后缺少文件转存凭据，已停止本批转存：{name}')
-            plan.append(DramaPlanItem(fid, token, name, target))
+            plan.append(DramaPlanItem(fid, token, name, target, beijing_file_date(current.get('updated_at'))))
         if pending:
             self._line(f'实时核对通过：{len(pending)} 个文件')
         return plan
@@ -652,6 +655,8 @@ class DramaTaskExecutor:
                 self._rename_by_fids(saved_fids=saved_fids, plan=plan, dest_root_fid=dest_root_fid)
                 for item, saved_fid in zip(plan, saved_fids):
                     self.transfer_count += 1
+                    if not batch:
+                        self.source_days[item.target_name.strip()] = item.source_day
                     data = dict(fid=saved_fid, file_name=item.origin_name, file_name_re=item.target_name, is_dir=False)
                     tag = f'{self.transfer_count}. {item.origin_name} -> {item.target_name}'
                     tree.create_node(tag, f'item-{self.transfer_count}', parent='root', data=data)

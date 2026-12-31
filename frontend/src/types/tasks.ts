@@ -93,7 +93,6 @@ export type SharePreviewItem = {
   filtered_by_size?: boolean | null
   filtered_by_keyword?: boolean | null
   filtered_by_filename_date?: boolean | null
-  filtered_by_year?: boolean | null
   filtered_by_folder?: string | null
   rename_note?: string | null
   dir?: boolean | null
@@ -106,7 +105,6 @@ export type SharePreviewResponse = {
   pwd_id?: string | null
   pdir_fid?: string | null
   share_author_name?: string | null
-  year_filter_reason?: string | null
   folder_filter_reason?: string | null
   items: SharePreviewItem[]
 }

@@ -736,8 +736,8 @@ class TelegramBotActions:
         addition: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         options = addition or {}
-        keys = ('min_size', 'filter_words', 'file_filter', 'file_filter_mode', 'filter_year',
-                'year_filter_enabled', 'file_min_date', 'filename_min_date', 'dir_min_date', 'folder_filter', 'folder_exclude',
+        keys = ('min_size', 'filter_words', 'file_filter', 'file_filter_mode',
+                'file_min_date', 'filename_min_date', 'dir_min_date', 'folder_filter', 'folder_exclude',
                 'folder_filter_mode', 'folder_exclude_mode', 'folder_priority', 'folder_priority_mode', 'rename_mode')
         payload = SharePreviewIn(
             **{key: options[key] for key in keys if options.get(key) is not None},
@@ -759,7 +759,7 @@ class TelegramBotActions:
         data["shareurl"] = payload.shareurl
         data["resolved_shareurl"] = _rewrite_shareurl_with_fid(payload.shareurl, resolved_fid or payload.pdir_fid)
         items = list(data.get("items") or [])
-        reasons = {'filtered_by_year': '年份不符', 'filtered_by_keyword': '匹配过滤词',
+        reasons = {'filtered_by_keyword': '匹配过滤词',
                    'filtered_by_size': '大小小于阈值', 'filtered_by_file_filter': '不包含筛选词',
                    'filtered_by_file_date': '早于文件时间过滤', 'filtered_by_filename_date': '文件名日期早于设定日期',
                    'filtered_by_search': '不匹配筛选规则'}

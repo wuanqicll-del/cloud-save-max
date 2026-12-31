@@ -21,6 +21,8 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
             lines.append(aggregate_failure(task.taskname, '转存', reason))
         else:
             lines.append(f'❌《{task.taskname}》执行失败：\n{reason}')
+    if warning := getattr(execution, '_source_time_warning', None):
+        lines.append(warning)
     suspects = getattr(execution, '_suspect_folders', None)
     if suspects:
         lines.append(f'⚠️《{task.taskname}》发现疑似假资源，已过滤 {len(suspects)} 个文件夹：')

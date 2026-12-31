@@ -1286,9 +1286,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         preview_list.append(item)
         if is_dir:
             child = filters.child(folder, file_name, updated_at)
-            if child.wrong_year:
-                item['filtered_by_year'] = True
-            elif child.blocked:
+            if child.blocked:
                 item['filtered_by_folder'] = child.blocked
             elif branches and fid not in branches:
                 item['skip_reason'] = '当前范围已锁定其他优先目录，可单独指定此目录'
@@ -1298,8 +1296,6 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 item['priority_match'] = child.priority
                 if child.local_skip:
                     item['rename_note'] = f'{child.local_skip}，继续检查子目录'
-        elif folder.wrong_year:
-            item['filtered_by_year'] = True
         elif branches:
             item['filtered_by_folder'] = '当前范围已锁定优先目录'
         elif folder.blocked or folder.local_skip:
@@ -1344,7 +1340,6 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 filtered_by_file_filter=bool(it.get("filtered_by_file_filter")) if it.get("filtered_by_file_filter") else None,
                 filtered_by_file_date=bool(it.get("filtered_by_file_date")) if it.get("filtered_by_file_date") else None,
                 filtered_by_filename_date=True if it.get('filtered_by_filename_date') else None,
-                filtered_by_year=True if it.get("filtered_by_year") else None,
                 filtered_by_folder=it.get("filtered_by_folder") or None,
                 filtered_by_search=bool(it.get("filtered_by_search")) if it.get("filtered_by_search") else None,
                 priority_match=bool(it.get("priority_match")) if it.get("priority_match") else None,
@@ -1358,8 +1353,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         pwd_id=str(pwd_id),
         pdir_fid=str(pdir_fid or ""),
         share_author_name=share_author_name or None,
-        year_filter_reason=folder.blocked if folder.wrong_year else None,
-        folder_filter_reason=folder.blocked if not folder.wrong_year and folder.blocked else None,
+        folder_filter_reason=folder.blocked or None,
         items=items,
     )
 

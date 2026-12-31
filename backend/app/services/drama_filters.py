@@ -12,7 +12,6 @@ from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
 from app.services.drama_sizes import size_levels
-from app.services.year_filter import active_filter_year, share_path_year_reason, year_allowed
 
 Item = dict[str, Any]
 ReadDirectory = Callable[[str, bool], Item | None]
@@ -181,7 +180,6 @@ class Folder:
     priority: bool = False
     blocked: str = ""
     expired: bool = False
-    wrong_year: bool = False
     name: str = ''
 
     @property
@@ -201,7 +199,6 @@ class FileGroup:
 
 class ShareFilters:
     def __init__(self, options: Item):
-        self.year = active_filter_year(options)
         self.levels = size_levels(options.get('min_size'))
         self.thresholds = tuple(self.levels)
         self.minimum = self.thresholds[0] if self.thresholds else 0
@@ -221,13 +218,11 @@ class ShareFilters:
         self.exclude_mode = options.get('folder_exclude_mode') or 'any'
         self.include_mode = options.get('folder_filter_mode') or 'all'
         self.priority_mode = options.get('folder_priority_mode') or 'all'
-        self.needs_path = bool(self.year or self.exclude or self.include or self.priority or self.dir_date)
+        self.needs_path = bool(self.exclude or self.include or self.priority or self.dir_date)
 
     def child(self, parent: Folder, name: str, updated_at: Any) -> Folder:
         if parent.blocked:
             return parent
-        if not year_allowed(name, self.year):
-            return Folder(blocked=f'文件夹年份不符：{name}（目标 {self.year}）', wrong_year=True)
         text = name.lower()
         if _matches(text, self.exclude, self.exclude_mode):
             return Folder(blocked=f'命中文件夹过滤词：{name}')
@@ -243,8 +238,6 @@ class ShareFilters:
 
     def file_flag(self, item: Item) -> str | None:
         name = item['file_name'].lower()
-        if not year_allowed(name, self.year):
-            return 'filtered_by_year'
         if self.minimum and (item.get('size') or 0) < self.minimum:
             return 'filtered_by_size'
         if _matches(name, self.excluded, 'any'):
@@ -274,10 +267,6 @@ class ShareFilters:
             found = self._locate(read, resolved, [])
             if found:
                 return data, found
-        reason = share_path_year_reason(data, resolved, self.year)
-        if reason:
-            return data, Folder(blocked=reason, wrong_year=True)
-        if not path:
             return data, Folder(blocked='无法确认分享目录路径，请重新选择目录')
         folder = root
         for entry in path:

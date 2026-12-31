@@ -124,8 +124,6 @@ export async function previewShare(payload: {
   tmdb_id?: number | null
   tmdb_media_type?: string | null
   rename_mode?: string | null
-  year_filter_enabled?: boolean
-  filter_year?: string | null
   task_uid?: string | null
 }) {
   const { data } = await http.post<SharePreviewResponse>('/tasks/share/preview', payload)

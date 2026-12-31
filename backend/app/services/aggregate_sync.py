@@ -138,9 +138,23 @@ def _verify(db, task, sync, executor, state, progress):
     else:
         snapshot = primary_snapshot(db, task)
         actual = {f['file_name']: f.get('size') for f in json.loads(snapshot.files_json)}
-        if _has_batch(state['files'], actual):
-            from app.extensions.runtime.task_executor import update_file_min_date
-            update_file_min_date(db, task, snapshot, logger.info, progress)
+        if not _has_batch(state['files'], actual):
+            return False
+        from app.extensions.runtime.task_executor import update_file_min_date
+
+        source = state.get('last_source')
+        if source:
+            if (source['season'], source['episode']) != (snapshot.saved_latest_season, snapshot.saved_latest_episode):
+                return True
+        elif snapshot.saved_latest_name not in state['files']:
+            return True
+        warning = update_file_min_date(db, task, snapshot, logger.info, progress, (source or {}).get('day', ''))
+        if warning:
+            try:
+                send_runtime(db, DRAMA_NOTIFY_TITLE, warning)
+            except Exception:
+                logger.warning('聚合追剧源文件时间提醒发送失败 task_id=%s', task.id, exc_info=True)
+        return True
     return _has_batch(state['files'], actual)
 
 

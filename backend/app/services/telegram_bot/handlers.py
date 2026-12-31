@@ -1066,7 +1066,7 @@ class TelegramBotHandler:
         rows: list[list[dict[str, str]]] = []
         lines: list[str] = []
         current_folder_label = _share_folder_label(current_shareurl, stack)
-        dir_items = [x for x in items if x.get('is_dir') and not x.get('filtered_by_year') and not x.get('filtered_by_folder')]
+        dir_items = [x for x in items if x.get('is_dir') and not x.get('filtered_by_folder')]
         lines = [
             "选择分享目录",
             f"目录: {current_folder_label}",
@@ -1074,7 +1074,7 @@ class TelegramBotHandler:
         ]
         if stack:
             rows.append([button("⬆️ 上一级", "brw", "share", "up")])
-        blocked = payload.get('year_filter_reason') or payload.get('folder_filter_reason')
+        blocked = payload.get('folder_filter_reason')
         if blocked:
             lines.append(str(blocked))
         else:

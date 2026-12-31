@@ -25,7 +25,7 @@ from app.extensions.runtime.plugin_registry import PluginRegistry
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 from app.services.drama_share_autoupdate import auto_update_enabled
-from app.services.drama_filters import ShareDirectoryCache, beijing_file_date
+from app.services.drama_filters import ShareDirectoryCache
 from app.services.drama_update_progress import AiredProgress, load_aired_progress
 
 
@@ -71,8 +71,9 @@ class ExecutionPayload:
     plugins_snapshot: list[dict[str, Any]]
 
 
-def update_file_min_date(db, task, snapshot_row, emit_line, progress):
-    if not snapshot_row or not progress or not progress.episode:
+def update_file_min_date(db, task, snapshot_row, emit_line, progress, source_day: str | None) -> str | None:
+    # None means the latest saved episode was not part of this transfer.
+    if source_day is None or not snapshot_row or not progress or not progress.episode:
         return
     if task.tmdb_media_type != 'tv' or task.tmdb_id != progress.tmdb_id:
         return
@@ -82,19 +83,17 @@ def update_file_min_date(db, task, snapshot_row, emit_line, progress):
             return
         if not progress.reached(snapshot_row.saved_latest_season, snapshot_row.saved_latest_episode):
             return
-        latest_name = str(snapshot_row.saved_latest_name or '').strip()
-        if not latest_name:
-            return
-        files = json.loads(snapshot_row.files_json or '[]')
-        file_time = next((f.get('updated_at') for f in files
-                          if str(f.get('file_name') or '').strip() == latest_name), None)
-        day = beijing_file_date(file_time)
+        if not source_day:
+            episode = f'S{snapshot_row.saved_latest_season:02d}E{snapshot_row.saved_latest_episode:02d}'
+            warning = f'⚠️《{task.taskname}》{episode} 分享源文件修改时间缺失或无效，未更新文件时间过滤。'
+            emit_line(warning)
+            return warning
         old_date = str(addition.get('file_min_date') or '').strip()
-        if day and day != old_date:
-            addition['file_min_date'] = day
+        if source_day != old_date:
+            addition['file_min_date'] = source_day
             task.addition_json = json.dumps(addition, ensure_ascii=False)
             db.commit()
-            emit_line(f"自动更新文件时间过滤: {old_date or '(无)'} -> {day}")
+            emit_line(f"自动更新文件时间过滤: {old_date or '(无)'} -> {source_day}（分享源文件）")
     except Exception:
         pass
 
@@ -164,7 +163,8 @@ class TaskExecutor:
         for execution in self.iter_runs(task, **options):
             pass
         # Direct callers do not use the manual/scheduled notification collectors.
-        warnings = getattr(execution, '_suspect_folders', None) or getattr(execution, '_tv_skips', None)
+        warnings = (getattr(execution, '_suspect_folders', None) or getattr(execution, '_tv_skips', None)
+                    or getattr(execution, '_source_time_warning', None))
         if warnings and not getattr(task, '_aggregate_batch', None):
             from app.services.notifications.sender import send_runtime
             from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
@@ -349,6 +349,7 @@ class TaskExecutor:
         started_at = log.started_at if run_tree is not None else datetime.now()
         task_id = int(getattr(task, "id", 0) or 0)
         snapshot_row = None
+        source_time_warning = None
 
         if adapter is None:
             log.set_stage("select_account")
@@ -492,7 +493,10 @@ class TaskExecutor:
                     PluginHookRunner.task_after(plugins, [task_data], default_adapter or adapter, emit_line=log.line)
             if persist_execution and task_id > 0:
                 snapshot_row = self._capture_snapshot(task, task_data, adapter, log)
-                update_file_min_date(self.db, task, snapshot_row, log.line, progress)
+                if snapshot_row and has_new_files:
+                    latest = str(snapshot_row.saved_latest_name or '').strip()
+                    source_time_warning = update_file_min_date(
+                        self.db, task, snapshot_row, log.line, progress, runner.source_days.get(latest))
             if run_tree is not None:
                 log.line(f'本次累计转存：{run_tree._transfer_count} 个文件')
             log.set_stage("end")
@@ -596,6 +600,7 @@ class TaskExecutor:
         execution._tmdb_skips = log.tmdb_skips
         execution._tv_skips = log.tv_skips
         execution._suspect_folders = log.suspect_folders
+        execution._source_time_warning = source_time_warning
         if run_tree is not None:
             task._runtime_has_new_files = bool(run_tree._transfer_count)
             if keep_runtime_tree:
