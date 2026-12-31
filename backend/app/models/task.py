@@ -17,7 +17,7 @@ class Task(Base):
     taskname: Mapped[str] = mapped_column(String(255), nullable=False)
     shareurl: Mapped[str] = mapped_column(Text, nullable=False)
     savepath: Mapped[str] = mapped_column(String(255), nullable=False)
-    pattern: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pattern: Mapped[str | None] = mapped_column(Text, nullable=True)
     replace: Mapped[str | None] = mapped_column(String(255), nullable=True)
     ignore_extension: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
     account_name: Mapped[str | None] = mapped_column(String(128), nullable=True)

@@ -13,7 +13,7 @@ class SharePreviewIn(BaseModel):
     pdir_fid: str | None = None
     max_items: int = Field(default=200, ge=1, le=2000)
     taskname: str | None = Field(default=None, max_length=255)
-    pattern: str | None = Field(default=None, max_length=255)
+    pattern: str | None = None
     replace: str | None = Field(default=None, max_length=255)
     savepath: str | None = Field(default=None, max_length=1024)
     ignore_extension: bool | None = None

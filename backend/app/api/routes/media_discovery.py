@@ -13,6 +13,7 @@ from app.db.session import get_db
 from app.schemas.media_discovery import DoubanCategoryListOut, MediaDiscoverListOut, TMDBDetailOut, TMDBSearchListOut
 from app.services.media_discovery import fetch_douban_list, list_douban_categories, tmdb_detail, tmdb_search
 from app.services.proxy_image_cache import ProxyImageCacheConfig, fetch_store_and_build_response, resolve_proxy_image_cache_dir, try_build_cached_response
+from app.services.tmdb_rename import has_episode_issue
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.douban_client import DoubanClient
 
@@ -85,6 +86,8 @@ def get_tmdb_detail(
         return TMDBDetailOut(media_type=mt or media_type, data={}, update_weekdays=[], episode_weekdays=[])
     configured, data, update_weekdays, episode_weekdays = tmdb_detail(db, media_type=mt, tmdb_id=tmdb_id)  # type: ignore[arg-type]
     db.commit()
+    if mt == "tv" and configured and data:
+        data = {**data, "has_episode_issue": has_episode_issue(data)}
     return TMDBDetailOut(
         media_type=mt,
         data=data or {},

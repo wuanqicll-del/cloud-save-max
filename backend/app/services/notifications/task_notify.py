@@ -25,6 +25,12 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
     if suspects:
         lines.append(f'⚠️《{task.taskname}》发现疑似假资源，已过滤 {len(suspects)} 个文件夹：')
         lines.extend(f'• {notice}' for notice in suspects)
+    tv_skips = getattr(execution, '_tv_skips', None)
+    if tv_skips:
+        lines.append(f'⚠️《{task.taskname}》无法确定电视剧集号，已跳过以下文件（按文件名去重，共 {len(tv_skips)} 个）。请检查命名规则：')
+        lines.extend('• ' + ' '.join(name.split())[:100] for name in sorted(tv_skips)[:5])
+        if len(tv_skips) > 5:
+            lines.append(f'另有 {len(tv_skips) - 5} 个未列出')
     skips = getattr(execution, '_tmdb_skips', None)
     if skips:
         title = 'TMDB 对照' if lines else f'⚠️《{task.taskname}》TMDB 对照'

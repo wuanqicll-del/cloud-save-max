@@ -229,6 +229,7 @@ def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree
                               tree_summary=str(batch.tree) if batch else None, adapter_snapshot='{}', plugins_snapshot='[]')
     execution._aggregate = True
     execution._tmdb_skips = log.tmdb_skips
+    execution._tv_skips = log.tv_skips
     execution._suspect_folders = log.suspect_folders
     execution._has_new_files = bool(batch and batch.tree._transfer_count)
     if keep_runtime_tree and batch:

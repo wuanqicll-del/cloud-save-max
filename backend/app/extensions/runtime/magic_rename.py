@@ -8,14 +8,74 @@ from typing import Any
 from natsort import natsorted
 
 
+TV_PATTERN = r"^.*\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mpg|mpeg|3gp|cas|zip)$"
+_TV_NUMBER = r"(?:\d{1,4}|[零〇一二三四五六七八九十百两]{1,6})"
+_TV_SEASON = re.compile(rf"(?<![a-z0-9])s(\d{{1,3}})(?![a-z0-9])|第\s*({_TV_NUMBER})\s*季", re.I)
+_TV_EPISODE = re.compile(
+    rf"(?<![a-z0-9])e(?:p(?:isode)?)?[ ._-]*(\d{{1,4}})(?![a-z0-9])|"
+    rf"第\s*({_TV_NUMBER})\s*[集话話]|(?<!\d)(\d{{1,4}})\s*[集话話]", re.I,
+)
+_TV_NOISE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}[-./年 ]\d{1,2}[-./月 ]\d{1,2}日?(?!\d)|"
+    r"(?<!\d)\d{3,4}\s*[x×]\s*\d{3,4}(?!\d)|"
+    r"[hx][ ._-]?26[456]|(?:ddp?|aac|dts|e?ac[ ._-]?3|truehd|atmos)[ ._-]*[1257]\.[01](?:\.[24])?|"
+    r"(?<!\d)(?:[257]\.1(?:\.[24])?|(?:23|29|59|119)\.\d+\s*fps|"
+    r"\d+\s*(?:fps|hz|bit|kbps|mbps|[kmgt]b|声道|帧|[kip]))(?![a-z0-9])",
+    re.I,
+)
+_TV_STANDALONE = re.compile(r"(?:^|[\W_])(\d{1,3})(?=$|[\W_])")
+_TV_RANGE = re.compile(r"(?:e(?:p)?\d{1,4}|第\s*\d{1,4}集?)\s*[-~至+]\s*(?:s\d{1,3})?(?:ep?|第)?\d{1,4}(?![a-z0-9])", re.I)
+
+
+def _tv_number(raw: str) -> int | None:
+    if raw.isdigit():
+        return int(raw)
+    from app.services.tmdb_rename import _cn_number
+
+    return _cn_number(raw.replace("〇", "零"))
+
+
+def _tv_numbers(file_name: str) -> tuple[int, int] | None:
+    from app.services.drama_share_consecutive import standard_episode
+
+    stem = os.path.splitext(file_name)[0]
+    if _TV_RANGE.search(stem):
+        return None
+    if pair := standard_episode(stem):
+        return pair if pair[1] else None
+    seasons = {_tv_number(m[1] or m[2]) for m in _TV_SEASON.finditer(stem)}
+    if len(seasons) > 1 or None in seasons:
+        return None
+    season = seasons.pop() if seasons else 1
+    episodes = {_tv_number(m[1] or m[2] or m[3]) for m in _TV_EPISODE.finditer(stem)}
+    if not episodes:
+        # Only use an isolated number after removing season and release metadata.
+        clean = _TV_NOISE.sub(" ", _TV_SEASON.sub(" ", stem))
+        episodes = {int(m[1]) for m in _TV_STANDALONE.finditer(clean)}
+    if len(episodes) != 1:
+        return None
+    episode = episodes.pop()
+    return (season, episode) if episode else None
+
+
+_SHOW_PLUS_PATTERN = (
+    r"^(?!.*(?:[（(【\[]\s*[上中下一二三]\s*[）)】\]]|[①②③]|(?<![a-z0-9])p(?:art)?[\s_.-]*[123](?![a-z0-9])))"
+    r".*?(?:第\s*|(?<![\d零一二三四五六七八九十百两])(?=\d{1,3}\s*[期周週]))"
+    r"(\d{1,4}|[零一二三四五六七八九十百两]{1,5})\s*[期周週]"
+    # A title such as 上班第一天 is not a part label.
+    r"(?![\s:：·、_.。\-—]*[上中下](?:半部分|部分|半场|半段|段|篇|集)?(?![\u3400-\u9fff]))"
+    r".*\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mpg|mpeg|3gp|cas|zip)$"
+)
+
+
 class MagicRename:
     magic_regex: dict[str, dict[str, str]] = {
         "$TV_MAGIC": {
-            "pattern": r".*\.(mp4|mkv|mov|m4v|avi|mpeg|ts|zip)$",
+            "pattern": TV_PATTERN,
             "replace": r"{TASKNAME}-{SXX}E{E0}.{EXT}",
         },
         "$SHOW_PLUS": {
-            "pattern": r"^(?!.*纯享)(?!.*加更).*?第(\d+)期(?![\s(（]?[上中下]).*?\.(mp4|mkv|zip)",
+            "pattern": _SHOW_PLUS_PATTERN,
             "replace": r"{TASKNAME}-{SXX}E{E0}.{EXT}",
         },
         "$SHOW_PRO": {
@@ -171,6 +231,30 @@ class MagicRename:
         file_name: str,
     ) -> str:
         replace = replace_template
+        if compiled_pattern is not None and compiled_pattern.pattern == TV_PATTERN:
+            if not compiled_pattern.match(file_name):
+                return file_name
+            numbers = _tv_numbers(file_name)
+            if not numbers:
+                return ""
+            season, episode = numbers
+            replace = replace.replace("{SXX}", f"S{season:02d}").replace("{S}", str(season))
+            replace = replace.replace("{E0}", f"{episode:02d}").replace("{E}", str(episode))
+        # Use the captured issue rather than an unrelated number in the title or date.
+        if compiled_pattern is not None and compiled_pattern.pattern == _SHOW_PLUS_PATTERN:
+            match = compiled_pattern.match(file_name)
+            if not match:
+                return file_name
+            raw = match[1]
+            if raw.isdigit():
+                issue = int(raw)
+            else:
+                from app.services.tmdb_rename import _cn_number
+
+                issue = _cn_number(raw)
+            if not issue:
+                return ""
+            replace = replace.replace("{E0}", f"{issue:02d}").replace("{E}", str(issue))
         for key_type, key, compiled_list in prep:
             if key_type == "taskname":
                 replace = replace.replace(key, str(self.magic_variable.get("{TASKNAME}", "")))

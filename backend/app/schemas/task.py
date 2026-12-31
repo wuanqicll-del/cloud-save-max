@@ -12,7 +12,7 @@ class TaskBase(BaseModel):
     shareurl: str
     savepath: str = Field(min_length=1, max_length=255)
     sync_task_uids: list[str] | None = None
-    pattern: str | None = Field(default=None, max_length=255)
+    pattern: str | None = None
     replace: str | None = Field(default=None, max_length=255)
     ignore_extension: bool = False
     account_name: str | None = Field(default=None, max_length=128)
@@ -33,7 +33,7 @@ class TaskUpdateIn(BaseModel):
     shareurl: str | None = None
     savepath: str | None = Field(default=None, min_length=1, max_length=255)
     sync_task_uids: list[str] | None = None
-    pattern: str | None = Field(default=None, max_length=255)
+    pattern: str | None = None
     replace: str | None = Field(default=None, max_length=255)
     ignore_extension: bool | None = None
     account_name: str | None = Field(default=None, max_length=128)

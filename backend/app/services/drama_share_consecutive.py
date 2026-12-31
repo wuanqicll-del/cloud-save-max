@@ -81,8 +81,9 @@ def _saved_index(known, mr, ignore_ext):
     return names, episodes
 
 
-def render_files(files, mr, *, known=(), ignore_ext=False, skips=None, saved_index=None, filters=None):
+def render_files(files, mr, *, known=(), ignore_ext=False, skips=None, saved_index=None, filters=None, tv_skips=None):
     """Annotate only eligible rows, keeping the winning source identity intact."""
+    from app.extensions.runtime.magic_rename import TV_PATTERN
     from app.extensions.runtime.rename_engine import transfer_name
 
     aggregate = getattr(mr, '_aggregate', False)
@@ -103,6 +104,11 @@ def render_files(files, mr, *, known=(), ignore_ext=False, skips=None, saved_ind
             continue
         target = transfer_name(mr, pattern, replace, name)
         if not target:
+            if not plan and pattern == TV_PATTERN:
+                item['skip_reason'] = '无法从文件名确定电视剧集号，请检查命名规则'
+                if tv_skips is not None:
+                    tv_skips.add(name)
+                continue
             reason = mr.blocked_reason(name) if plan else None
             item['skip_reason'] = reason or ('无法对照 TMDB 集号' if plan else '重命名结果为空')
             if plan and skips is not None:
@@ -117,9 +123,7 @@ def render_files(files, mr, *, known=(), ignore_ext=False, skips=None, saved_ind
             continue
         item['file_name_re'] = target
         if target == name:
-            if plan and not numbered:
-                item['rename_note'] = '附加内容，保持原名'
-            elif search and not search.search(name):
+            if search and not search.search(name):
                 item['rename_note'] = '原名已有季集号，未匹配改名规则，保留原名'
             else:
                 item['rename_note'] = '无需改名' if replace else '未设置替换表达式，保留原名'
@@ -249,7 +253,7 @@ class EpisodePlanner:
         for group in groups:
             mr = engine.for_folder(f['file_name'] for f in group.files) if hasattr(engine, 'for_folder') else engine
             render_files(group.files, mr, ignore_ext=self.ignore_ext, skips=skips, saved_index=self.saved_index,
-                         filters=self.filters)
+                         filters=self.filters, tv_skips=getattr(self.log, 'tv_skips', None))
             files = [item for item in group.files if item.get('file_name_re')]
             if not files:
                 continue

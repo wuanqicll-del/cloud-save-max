@@ -164,7 +164,8 @@ class TaskExecutor:
         for execution in self.iter_runs(task, **options):
             pass
         # Direct callers do not use the manual/scheduled notification collectors.
-        if getattr(execution, '_suspect_folders', None) and not getattr(task, '_aggregate_batch', None):
+        warnings = getattr(execution, '_suspect_folders', None) or getattr(execution, '_tv_skips', None)
+        if warnings and not getattr(task, '_aggregate_batch', None):
             from app.services.notifications.sender import send_runtime
             from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
 
@@ -173,7 +174,7 @@ class TaskExecutor:
                 if notify:
                     send_runtime(self.db, DRAMA_NOTIFY_TITLE, section)
             except Exception:
-                logger.warning('疑似假资源提醒发送失败 task_id=%s', task.id, exc_info=True)
+                logger.warning('追剧资源提醒发送失败 task_id=%s', task.id, exc_info=True)
         return execution
 
     def iter_runs(self, task: Task, **options):
@@ -593,6 +594,7 @@ class TaskExecutor:
             plugins_snapshot=json.dumps(payload.plugins_snapshot, ensure_ascii=False),
         )
         execution._tmdb_skips = log.tmdb_skips
+        execution._tv_skips = log.tv_skips
         execution._suspect_folders = log.suspect_folders
         if run_tree is not None:
             task._runtime_has_new_files = bool(run_tree._transfer_count)

@@ -15,6 +15,7 @@ class ExecutionLog:
     emit_stage: Callable[[str], None] | None = field(default=None, repr=False)
     emit_progress: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
     tmdb_skips: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    tv_skips: set[str] = field(default_factory=set, repr=False)
     suspect_folders: list[str] = field(default_factory=list, repr=False)
 
     def set_stage(self, stage: str | None) -> None:

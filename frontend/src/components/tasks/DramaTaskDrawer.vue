@@ -141,6 +141,7 @@ let templateDefaults: TemplateDefaults | undefined
 let templatesReady: Promise<unknown>
 let templateLoad = 0
 let templateSelection = 0
+const showMissingIssueHint = ref(false)
 const saveTemplateDialogVisible = ref(false)
 const saveTemplateName = ref('')
 
@@ -827,6 +828,7 @@ async function confirmTmdbLink() {
   if (id <= 0) return
   const selection = ++templateSelection
   const linkedType = tmdbLink.type
+  showMissingIssueHint.value = false
   state.tmdb_id = id
   state.tmdb_media_type = linkedType
   if (tmdbLink.type === 'tv' && tmdbLink.configured && state.runweek_mode === 'auto') {
@@ -853,6 +855,7 @@ async function confirmTmdbLink() {
 }
 
 function clearTmdbLink() {
+  showMissingIssueHint.value = false
   state.tmdb_id = null
   state.tmdb_media_type = null
   state.runweek_mode = 'manual'
@@ -1555,6 +1558,7 @@ async function autoFillSavepath(runId: number) {
 
 function syncState() {
   templateSelection++
+  showMissingIssueHint.value = false
   selectedTemplateId.value = null
   pendingSyncTasks.value = []
   pendingUidCounter = 0
@@ -2351,10 +2355,22 @@ async function selectDefaultTemplate(id: number, detail: any, selection: number)
   if (category !== '电视剧' && category !== '综艺') return
   await templatesReady
   if (selection !== templateSelection || !props.modelValue || state.tmdb_media_type !== 'tv' || Number(state.tmdb_id) !== id) return
+  showMissingIssueHint.value = !isEditing.value && category === '综艺' && detail.has_episode_issue === false
+  if (showMissingIssueHint.value) tmdbLink.detailsById[id] = detail
   const templateId = templateDefaults?.[category]
-  if (!templateId) return
-  selectedTemplateId.value = templateId
-  applyTemplate(templateId)
+  if (templateId) {
+    selectedTemplateId.value = templateId
+    applyTemplate(templateId)
+  }
+  if (showMissingIssueHint.value) {
+    state.addition.rename_mode = ''
+    if (magicRegex.rules.some(rule => rule.key === '$SHOW_PLUS')) {
+      magicRegex.selectedKey = '$SHOW_PLUS'
+      await applyMagicRule('$SHOW_PLUS')
+    } else {
+      ElMessage.warning('未加载到综艺单期命名规则，请手动确认命名设置')
+    }
+  }
 }
 
 function applyTemplate(id: number | null) {
@@ -2724,7 +2740,10 @@ async function submitSaveTemplate() {
       </div>
 
       <div class="drawer-form__section">
-        <div class="drawer-form__section-title">重命名设置</div>
+        <div class="drawer-form__section-title rename-title">
+          重命名设置
+          <span v-if="showMissingIssueHint" class="rename-title__warning" role="status">TMDB 无期数，请确认命名规则</span>
+        </div>
         <el-form-item label="命名模式">
           <el-radio-group v-model="state.addition.rename_mode">
             <el-radio-button value="">按规则命名</el-radio-button>
@@ -3272,6 +3291,19 @@ async function submitSaveTemplate() {
   font-size: 16px;
   font-weight: 700;
   color: var(--el-text-color-primary);
+}
+
+.rename-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.rename-title__warning {
+  color: var(--el-color-danger);
+  font-size: 14px;
+  font-weight: 700;
 }
 
 .drawer-custom-title {
