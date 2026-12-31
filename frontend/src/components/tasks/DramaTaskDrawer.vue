@@ -2355,7 +2355,7 @@ async function selectDefaultTemplate(id: number, detail: any, selection: number)
   if (category !== '电视剧' && category !== '综艺') return
   await templatesReady
   if (selection !== templateSelection || !props.modelValue || state.tmdb_media_type !== 'tv' || Number(state.tmdb_id) !== id) return
-  showMissingIssueHint.value = !isEditing.value && category === '综艺' && detail.has_episode_issue === false
+  showMissingIssueHint.value = category === '综艺' && detail.has_episode_issue === false
   if (showMissingIssueHint.value) tmdbLink.detailsById[id] = detail
   const templateId = templateDefaults?.[category]
   if (templateId) {

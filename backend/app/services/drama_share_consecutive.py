@@ -22,16 +22,21 @@ def standard_episode(name: str) -> tuple[int, int] | None:
     return (int(match[1]), int(match[2])) if match else None
 
 
+def protected_episode(name: str, mr: Any) -> tuple[int, int] | None:
+    if getattr(mr, '_aggregate', False) or _is_video_file(name):
+        return standard_episode(name)
+    return None
+
+
 def _extract_episode(file_name: str, *, mr: Any = None) -> tuple[int | None, int | None]:
-    """Read an already numbered aggregate file or resolve the configured rule."""
+    """Prefer the source season and episode over numbers inferred by a rule."""
     text = str(file_name or "").strip()
     if not text:
         return None, None
-    # 没有重命名规则，直接返回
+    if key := protected_episode(text, mr):
+        return key
     if mr is None:
         return None, None
-    if getattr(mr, '_aggregate', False) and (key := standard_episode(text)):
-        return key
     resolved_pattern = str(getattr(mr, "_resolved_pattern", "") or "").strip()
     resolved_replace = str(getattr(mr, "_resolved_replace", "") or "").strip()
     if not resolved_pattern and not resolved_replace:
@@ -95,7 +100,7 @@ def render_files(files, mr, *, known=(), ignore_ext=False, skips=None, saved_ind
     winners = {}
     for item in files:
         name = item['file_name']
-        numbered = standard_episode(name) if aggregate else None
+        numbered = protected_episode(name, mr)
         if not numbered and search and not search.search(name):
             item['filtered_by_search'] = True
             continue
@@ -205,6 +210,8 @@ class EpisodePlanner:
         self.ranks = {}
         self.choices = {}
         self.direct = None
+        self.tmdb_error = None
+        self.has_numbered_media = False
 
     def _eligible(self, files):
         for item in files:
@@ -242,7 +249,11 @@ class EpisodePlanner:
         engine = self.engine
         fatal = getattr(getattr(engine, 'plan', None), 'fatal_reason', None)
         if groups and fatal and not getattr(engine, '_aggregate', False):
-            raise RuntimeError(fatal)
+            # Another share may contain usable season/episode numbers without a TMDB table.
+            self.tmdb_error = fatal
+            if not self.has_numbered_media:
+                self.has_numbered_media = any(protected_episode(f['file_name'], engine)
+                                              for group in groups for f in group.files)
         skips = self.skips
         if skips is not None and url != self.current_url:
             skips = self.candidate_skips.setdefault(url, {})
@@ -294,6 +305,8 @@ class EpisodePlanner:
         return all(self.ranks.get((season, ep), (-1,))[0] == top for ep in range(self.current + 1, latest + 1))
 
     def finish(self, *, last=None, log=None) -> list[Selection]:
+        if self.tmdb_error and not self.has_numbered_media:
+            raise RuntimeError(self.tmdb_error)
         if not self.consecutive:
             return [self.direct[1]] if self.direct else []
         first = self.current + 1

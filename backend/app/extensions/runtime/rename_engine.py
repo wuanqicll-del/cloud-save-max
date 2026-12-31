@@ -45,18 +45,17 @@ def _rule_engine(db: Session | None, task_data: dict[str, Any], *, rule_requires
 
 def transfer_name(mr: MagicRename, pattern: str, replace: str, name: str) -> str:
     """Render a transfer target without numbering an already numbered episode twice."""
-    if getattr(mr, '_aggregate', False):
-        from app.services.drama_share_consecutive import standard_episode
+    from app.services.drama_share_consecutive import protected_episode
 
-        if numbered := standard_episode(name):
-            season, episode = numbered
-            if isinstance(mr, TmdbMagicRename):
-                return mr.render_target(name, episode, season=season)
-            if not replace:
-                return name
-            for key in ('{E0}', '{E2}', '{E3}'):
-                replace = replace.replace(key, f'{episode:02d}')
-            replace = replace.replace('{SXX}', f'S{season:02d}')
+    if numbered := protected_episode(name, mr):
+        season, episode = numbered
+        if isinstance(mr, TmdbMagicRename):
+            return mr.render_target(name, episode, season=season)
+        if not replace:
+            return name
+        for key in ('{E0}', '{E2}', '{E3}'):
+            replace = replace.replace(key, f'{episode:02d}')
+        replace = replace.replace('{SXX}', f'S{season:02d}')
     return mr.sub(pattern, replace, name)
 
 
@@ -76,9 +75,8 @@ def build_rename_engine(
         if engine is not None and aggregate:
             engine._aggregate = True
         return engine
-    if aggregate:
-        from app.services.drama_share_consecutive import standard_episode
-        name_list = [name for name in name_list if not standard_episode(name)]
+    from app.services.drama_share_consecutive import standard_episode
+    name_list = [name for name in name_list if not standard_episode(name)]
 
     taskname = str(task_data.get("taskname") or "")
     try:
