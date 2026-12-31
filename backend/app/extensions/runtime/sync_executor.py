@@ -15,12 +15,12 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from sqlalchemy import delete, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from treelib import Tree
 
 from app.core.errors import ApiError, bad_request
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, is_sqlite_locked_error
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.plugin_hooks import PluginHookRunner
 from app.extensions.runtime.sync_plugin_loader import sync_sync_plugin_definitions
@@ -38,6 +38,19 @@ from app.services.sync_source_cleanup import CleanupQueue
 from app.services.sync_tasks import validate_source_cleanup
 
 logger = logging.getLogger(__name__)
+
+
+def retry_sync_write(db: Session, write: Callable[[], None]) -> None:
+    """Replay only a self-contained database write, never a transfer or a notification."""
+    for attempt in range(3):
+        try:
+            write()
+            return
+        except OperationalError as exc:
+            db.rollback()
+            if attempt == 2 or not is_sqlite_locked_error(exc):
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 EndpointType = Literal["local", "openlist"]
@@ -310,18 +323,10 @@ class SyncExecutor:
         try:
             lock_now = datetime.now()
             self.db.add(SyncTaskLock(sync_task_id=task_id, locked_at=lock_now, owner=lock_owner))
-            self.db.commit()
+            self.db.flush()
         except IntegrityError:
             self.db.rollback()
             raise ApiError(code="SYNC_TASK_RUNNING", message="同步任务正在执行", http_status=409, detail=str(task_id))
-
-        def _release_lock() -> None:
-            try:
-                with SessionLocal() as ldb:
-                    ldb.execute(delete(SyncTaskLock).where(SyncTaskLock.sync_task_id == task_id))
-                    ldb.commit()
-            except Exception:
-                pass
 
         now = datetime.now()
         execution = SyncExecution(
@@ -347,15 +352,25 @@ class SyncExecutor:
         try:
             self.db.add(execution)
             self.db.flush()
+            execution_id = int(execution.id)
             self.db.commit()
         except Exception:
             self.db.rollback()
-            _release_lock()
             raise
-        if logger.isEnabledFor(logging.DEBUG):
-            pass
 
-        cancel_checker = _CancelChecker(int(execution.id))
+        unlock = delete(SyncTaskLock).where(
+            SyncTaskLock.sync_task_id == task_id, SyncTaskLock.owner == lock_owner,
+            SyncTaskLock.locked_at == lock_now,
+        )
+        released = False
+
+        def commit_result():
+            nonlocal released
+            self.db.execute(unlock)
+            self.db.commit()
+            released = True
+
+        cancel_checker = _CancelChecker(execution_id)
 
         try:
             if on_started is not None:
@@ -584,17 +599,12 @@ class SyncExecutor:
                 if not force and now_ts - last_persist < 0.8:
                     return
                 last_persist = now_ts
-                updates = list(pending_file_updates.items())
-                pending_file_updates.clear()
-                if len(updates) > 200:
-                    keep = updates[200:]
-                    for k, v in keep:
-                        pending_file_updates[k] = v
-                    updates = updates[:200]
-                with SessionLocal() as w:
+                updates = list(pending_file_updates.items())[:200]
+
+                def write_progress():
                     w.execute(
                         update(SyncExecution)
-                        .where(SyncExecution.id == int(execution.id))
+                        .where(SyncExecution.id == execution_id)
                         .values(
                             stage=log.stage,
                             heartbeat_at=datetime.now(),
@@ -605,10 +615,16 @@ class SyncExecutor:
                     for p, payload in updates:
                         w.execute(
                             update(SyncExecutionFile)
-                            .where(SyncExecutionFile.sync_execution_id == int(execution.id), SyncExecutionFile.path == str(p))
+                            .where(SyncExecutionFile.sync_execution_id == execution_id, SyncExecutionFile.path == str(p))
                             .values(**payload)
                         )
                     w.commit()
+
+                with SessionLocal() as w:
+                    retry_sync_write(w, write_progress)
+                for path, payload in updates:
+                    if pending_file_updates.get(path) is payload:
+                        del pending_file_updates[path]
 
             def update_file_row(path: str, *, action: str, status: str, size: int | None = None, message: str | None = None) -> None:
                 if not path:
@@ -818,57 +834,55 @@ class SyncExecutor:
             if cleanup_errors:
                 execution.message += f"，其中 {len(cleanup_errors)} 个源文件清理未完成：{next(iter(cleanup_errors.values()))}"
             execution.heartbeat_at = datetime.now()
-            self.db.commit()
-            _release_lock()
+            commit_result()
             if failed_files and notify_failure:
                 send_sync_execution_notification(self.db, task, execution)
             if not failed_files:
                 log.section("同步完成")
             return execution
-        except SyncCancelled as exc:
-            message = str(getattr(exc, "message", None) or str(exc) or "cancelled").strip() or "cancelled"
-            log.set_stage("aborted")
-            log.section("已停止")
-            log.line(message)
-
-            with SessionLocal() as w:
-                w.execute(
-                    update(SyncExecutionFile)
-                    .where(
-                        SyncExecutionFile.sync_execution_id == int(execution.id),
-                        SyncExecutionFile.status.in_(["pending", "syncing"]),
-                    )
-                    .values(status="aborted", message="aborted", updated_at=datetime.now())
-                )
-                w.commit()
-
-            execution.status = "aborted"
-            execution.finished_at = datetime.now()
-            execution.stage = log.stage
-            execution.run_log = log.render()
-            execution.message = f"aborted: {message}"
-            execution.heartbeat_at = datetime.now()
-            self.db.commit()
-            _release_lock()
-            return execution
         except Exception as exc:
+            self.db.rollback()
+            stopped = isinstance(exc, SyncCancelled)
             message = getattr(exc, "message", None) or str(exc).strip() or type(exc).__name__
-            log.set_stage("error")
-            log.section("异常")
+            log.set_stage("aborted" if stopped else "error")
+            log.section("已停止" if stopped else "异常")
             log.line(message)
 
-            execution.status = "failed"
-            execution.finished_at = datetime.now()
-            execution.stage = log.stage
-            execution.stats_json = json.dumps({}, ensure_ascii=False)
-            execution.run_log = log.render()
-            execution.message = message
-            execution.heartbeat_at = datetime.now()
-            self.db.commit()
-            _release_lock()
+            def save_interruption():
+                if stopped:
+                    self.db.execute(update(SyncExecutionFile).where(
+                        SyncExecutionFile.sync_execution_id == execution_id,
+                        SyncExecutionFile.status.in_(["pending", "syncing"]),
+                    ).values(status="aborted", message="aborted", updated_at=datetime.now()))
+                execution.status = "aborted" if stopped else "failed"
+                execution.finished_at = execution.heartbeat_at = datetime.now()
+                execution.stage = log.stage
+                execution.run_log = log.render()
+                execution.message = f"aborted: {message}" if stopped else message
+                commit_result()
+
+            retry_sync_write(self.db, save_interruption)
+            if stopped:
+                return execution
             if notify_failure:
                 send_sync_execution_notification(self.db, task, execution)
             raise
+        finally:
+            if not released:
+                self.db.rollback()
+
+                def release_interrupted():
+                    # A failed terminal write must not leave a running row blocking resume.
+                    self.db.execute(update(SyncExecution).where(
+                        SyncExecution.id == execution_id, SyncExecution.status == 'running',
+                    ).values(status='failed', stage='error', heartbeat_at=datetime.now(), finished_at=datetime.now(),
+                             message='同步结果写入失败，下次执行时核对并续接'))
+                    commit_result()
+
+                try:
+                    retry_sync_write(self.db, release_interrupted)
+                except Exception:
+                    logger.exception('无法保存同步中断状态并释放执行锁 sync_task_id=%s', task_id)
 
     def _load_strategy(self, task: SyncTask, *, override: dict[str, Any] | None) -> Strategy:
         base: dict[str, Any] = {}

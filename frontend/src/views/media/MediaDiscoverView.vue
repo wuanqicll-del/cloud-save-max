@@ -826,7 +826,6 @@ onMounted(async () => {
       :submitting="taskDrawer.submitting"
       :preset-taskname="taskDrawer.presetTaskname"
       :preset-tmdb="taskDrawer.presetTmdb"
-      :auto-deep-suggest="!taskDrawer.currentTask"
       @save="handleTaskSave"
     />
 

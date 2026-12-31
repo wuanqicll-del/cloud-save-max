@@ -6,8 +6,10 @@ import logging
 import os
 import re
 import threading
+import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any
 
 import requests
@@ -25,8 +27,7 @@ from app.services.invalid_share_links import list_invalid_shareurls
 
 
 SOURCE_KEYS = ("cloudsaver", "pansou")
-AGGREGATE_DRAMA_SEARCH = "__aggregate_drama__"
-AGGREGATE_DRAMA_DRIVES = ("115", "quark")
+PANSOU_RECHECK_DEFAULT = 8
 
 
 # 中文数字与“第”在标题里相当于分隔符，不视为“被包在别的词里”
@@ -91,10 +92,51 @@ def _title_contains_keyword(title: str, keyword: str) -> bool:
 EXTERNAL_TIMEOUT = (15, 200)
 logger = logging.getLogger(__name__)
 
-# 搜索结果缓存
+# Only the source batches are shared. Filtering and validation mutate per-request copies.
 _search_cache_ttl = 300
-_search_cache: TTLCache[str, tuple[list[dict[str, Any]], bool, str | None]] = TTLCache(maxsize=500, ttl=_search_cache_ttl)
-_search_cache_lock = threading.Lock()
+_search_cache = TTLCache(maxsize=500, ttl=_search_cache_ttl)
+_search_cache_lock = threading.Condition()
+_search_flights = {}
+
+
+class _SearchFlight:
+    def __init__(self, cancelled):
+        self.clients = [cancelled]
+        self.batches = []
+        self.done = False
+
+    def is_set(self):
+        with _search_cache_lock:
+            return all(event is not None and event.is_set() for event in self.clients)
+
+    def wait(self, seconds):
+        # A disconnected UI must not cancel the recheck for a waiting task.
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0:
+            with _search_cache_lock:
+                for event in self.clients:
+                    if event is None or not event.is_set():
+                        break
+                else:
+                    return True
+            if event is None:
+                time.sleep(remaining)
+                break
+            event.wait(remaining)
+        return self.is_set()
+
+    def follow(self, cancelled, deliver):
+        index = 0
+        while not (cancelled and cancelled.is_set()):
+            with _search_cache_lock:
+                if index == len(self.batches):
+                    if self.done:
+                        return
+                    _search_cache_lock.wait(timeout=0.5 if cancelled else None)
+                    continue
+                items = self.batches[index]
+                index += 1
+            deliver(items)
 
 
 def _get_search_cache_ttl() -> int:
@@ -113,14 +155,17 @@ def _get_search_cache_ttl() -> int:
 def _update_search_cache_ttl() -> None:
     global _search_cache, _search_cache_ttl
     ttl = _get_search_cache_ttl()
-    if ttl != _search_cache_ttl:
-        _search_cache_ttl = ttl
-        _search_cache = TTLCache(maxsize=500, ttl=ttl)
+    with _search_cache_lock:
+        if ttl != _search_cache_ttl:
+            _search_cache_ttl = ttl
+            _search_cache = TTLCache(maxsize=500, ttl=ttl)
+            _search_flights.clear()
 
 
 def cache_clear() -> None:
     with _search_cache_lock:
         _search_cache.clear()
+        _search_flights.clear()
 
 SUPPORTED_CLOUD_TYPES = {
     "quark",
@@ -166,7 +211,7 @@ def _pansou_cloud_type(value: str | None) -> str | None:
         return None
     mapping = {
         "115": "115",
-        "123pan": "pan123",
+        "123pan": "123",
         "cloud189": "tianyi",
         "baidu": "baidu",
         "quark": "quark",
@@ -268,6 +313,11 @@ def ensure_default_sources(db: Session) -> dict[str, ResourceSearchSource]:
     return existing
 
 
+def _pansou_recheck_delay(cfg: dict[str, Any]) -> int:
+    seconds = cfg.get("recheck_delay_seconds")
+    return seconds if type(seconds) is int and 0 <= seconds <= 30 else PANSOU_RECHECK_DEFAULT
+
+
 def list_sources(db: Session) -> list[dict[str, Any]]:
     rows = ensure_default_sources(db)
     out: list[dict[str, Any]] = []
@@ -282,6 +332,7 @@ def list_sources(db: Session) -> list[dict[str, Any]]:
             item["password"] = None
         elif key == "pansou":
             item["server"] = cfg.get("server") or None
+            item["recheck_delay_seconds"] = _pansou_recheck_delay(cfg)
         out.append(item)
     return out
 
@@ -302,6 +353,8 @@ def update_source(db: Session, key: str, payload: dict[str, Any]) -> ResourceSea
         cfg["server"] = str(payload["server"] or "").strip()
 
     if key == "pansou":
+        if payload.get("recheck_delay_seconds") is not None:
+            cfg["recheck_delay_seconds"] = payload["recheck_delay_seconds"]
         row.config_json = _dumps(cfg)
         db.flush()
         return row
@@ -463,65 +516,74 @@ class CloudSaverClient:
 
 
 class PanSouClient:
+    _DEFAULT_TYPES = ("quark", "123", "115", "uc", "tianyi", "aliyun", "xunlei", "baidu")
+    _GROUP_KEYS = {
+        "115": ("115", "pan115", "cloud115"),
+        "123": ("123", "123pan", "pan123"),
+        "tianyi": ("tianyi", "cloud189"),
+        "baidu": ("baidu", "baidupan", "baiduPan"),
+    }
+
     def __init__(self, server: str):
         self.server = server.rstrip("/")
         self.session = requests.Session()
 
-    def search(self, keyword: str, refresh: bool = False, *, drive_type: str | None = None, aggregate: bool = False) -> list[dict[str, Any]]:
-        try:
-            url = f"{self.server}/api/search"
-            cloud_type = _pansou_cloud_type(drive_type)
-            aggregate_drives = ()
-            if drive_type == AGGREGATE_DRAMA_SEARCH:
-                aggregate_drives = AGGREGATE_DRAMA_DRIVES
-            elif aggregate and (drive := _normalize_drive_type(drive_type)) in AGGREGATE_DRAMA_DRIVES:
-                aggregate_drives = (drive,)
-            params = {
-                "kw": keyword,
-                "cloud_types": [cloud_type]
-                if cloud_type
-                else ["quark", "pan123", "pan115", "uc", "tianyi", "aliyun", "xunlei", "baidu"],
-                "res": "merge",
-                "refresh": bool(refresh),
-            }
-            if aggregate_drives:
-                params["cloud_types"] = ",".join(aggregate_drives)
-            res = self.session.get(url, params=params, timeout=EXTERNAL_TIMEOUT)
-            data = res.json()
-            if data.get("code") != 0:
-                return []
-            merged = (data.get("data") or {}).get("merged_by_type") or {}
-            if aggregate_drives:
+    def search_batches(
+        self, keyword: str, refresh: bool = False, *, drive_type: str | None = None,
+        aggregate: bool = False, recheck_delay_seconds: int = PANSOU_RECHECK_DEFAULT,
+        cancelled: threading.Event | None = None,
+    ) -> Iterator[list[dict[str, Any]]]:
+        cloud_type = _pansou_cloud_type(drive_type)
+        if aggregate and (not cloud_type or cloud_type == '115'):
+            return
+        if cloud_type:
+            drives = (cloud_type,)
+        else:
+            drives = self._DEFAULT_TYPES
+        params = {
+            "kw": keyword,
+            "cloud_types": ",".join(drives),
+            "res": "merge",
+            "ext": json.dumps({"referer": "https://dm.xueximeng.com"}, separators=(",", ":")),
+        }
+        # Reserve the follow-up within the UI's 60-second request timeout.
+        delays = (0, recheck_delay_seconds) if recheck_delay_seconds else (0,)
+        first_budget = min(45, 55 - recheck_delay_seconds - 8)
+        seen: set[str] = set()
+        for delay in delays:
+            if cancelled is not None:
+                if cancelled.wait(delay):
+                    return
+            elif delay:
+                time.sleep(delay)
+            budget = 8 if delay else first_budget
+            connect = min(5, budget / 2)
+            try:
+                response = self.session.get(
+                    f"{self.server}/api/search",
+                    params={**params, "refresh": "true" if refresh and not delay else "false"},
+                    timeout=(connect, budget - connect),
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or data.get("code", 0) != 0:
+                    break
+                payload = data.get("data", data)
+                merged = payload.get("merged_by_type") if isinstance(payload, dict) else None
                 if not isinstance(merged, dict):
-                    return []
-                groups = (("115", "pan115", "cloud115") if drive == "115" else (drive,) for drive in aggregate_drives)
-                return self.format_search_results([
-                    item
-                    for keys in groups
-                    for key in keys
-                    if isinstance(merged.get(key), list)
-                    for item in merged[key]
-                ])
-            items: Any = []
-            if cloud_type:
-                keys: list[str] = [cloud_type, cloud_type.lower()]
-                if cloud_type == "tianyi":
-                    keys.extend(["cloud189", "tianyi"])
-                elif cloud_type == "pan115":
-                    keys.extend(["cloud115", "pan115", "115"])
-                elif cloud_type == "pan123":
-                    keys.extend(["123pan", "pan123"])
-                elif cloud_type == "baidu":
-                    keys.extend(["baidu", "baidupan", "baiduPan"])
-                for k in keys:
-                    if isinstance(merged, dict) and isinstance(merged.get(k), list):
-                        items = merged.get(k) or []
-                        break
-            if not items:
-                items = (merged.get("quark") if isinstance(merged, dict) else None) or []
-            return self.format_search_results(items)
-        except Exception:
-            return []
+                    break
+            except (requests.RequestException, ValueError):
+                break
+            items = [
+                item
+                for drive in drives
+                for key in self._GROUP_KEYS.get(drive, (drive,))
+                if isinstance(merged.get(key), list)
+                for item in merged[key]
+            ]
+            batch = [row for row in self.format_search_results(items) if row["shareurl"] not in seen]
+            seen.update(row["shareurl"] for row in batch)
+            yield batch
 
     def format_search_results(self, search_results: Any) -> list[dict[str, Any]]:
         import re
@@ -716,94 +778,153 @@ def fetch_task_suggestions(
     search_date_from: str = "",
     search_filter_mode: str = "",
     search_exclude_mode: str = "",
+    on_batch: Callable[[list[dict[str, Any]], str | None], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
     keyword = str(keyword or "").strip()
     if len(keyword) < 2:
         return ([], False, None)
     deep = deep or 0
     dt_filter = _normalize_drive_type(drive_type)
-    aggregate_all = dt_filter == AGGREGATE_DRAMA_SEARCH
-    aggregate = aggregate or aggregate_all
+    if dt_filter == '__aggregate_drama__' or (aggregate and (dt_filter == '115' or not _pansou_cloud_type(dt_filter))):
+        return ([], False, '请先选择资源账号')
     filter_keywords = [kw.strip().lower() for kw in str(search_filter or "").split("|") if kw.strip()]
     exclude_keywords = [kw.strip().lower() for kw in str(search_exclude or "").split("|") if kw.strip()]
     date_from = str(search_date_from or "").strip()
     filter_mode = str(search_filter_mode or "all").strip().lower()  # all / any
     exclude_mode = str(search_exclude_mode or "any").strip().lower()  # all / any
 
-    # 缓存查找
-    cache_key = f"{keyword}|{deep}|{dt_filter}|{search_filter}|{search_exclude}|{date_from}|{filter_mode}|{exclude_mode}|{aggregate}"
-    _update_search_cache_ttl()
-    with _search_cache_lock:
-        cached = _search_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_filter": filter_keywords})
-
     rows = ensure_default_sources(db)
-    cfg_cs = _loads(rows["cloudsaver"].config_json or "")
     cfg_ps = _loads(rows["pansou"].config_json or "")
-    _log_debug(
-        "[suggestions] sources",
-        {
-            "cloudsaver": {"enabled": bool(rows["cloudsaver"].enabled), "config": cfg_cs},
-            "pansou": {"enabled": bool(rows["pansou"].enabled), "config": cfg_ps},
-        },
-    )
+    recheck_delay = _pansou_recheck_delay(cfg_ps)
+    cfg_cs = _loads(rows["cloudsaver"].config_json or "")
+    cs_enabled = bool(rows['cloudsaver'].enabled)
+    server = str(cfg_ps.get('server') or '').strip() if rows['pansou'].enabled else ''
+    cache_key = (keyword.lower(), deep, dt_filter, recheck_delay, server, cs_enabled,
+                 cfg_cs.get('server') if cs_enabled else None, cfg_cs.get('username') if cs_enabled else None)
 
     def cs_search():
         try:
-            if not rows["cloudsaver"].enabled:
-                return ([], None)
             server = str(cfg_cs.get("server") or "").strip()
             username = str(cfg_cs.get("username") or "").strip()
             password = str(cfg_cs.get("password") or "")
             token = str(cfg_cs.get("token") or "")
             if not (server and username and password):
-                return ([], None)
+                return None
             cs = CloudSaverClient(server)
             cs.set_auth(username=username, password=password, token=token)
             search = cs.auto_login_search(keyword.lower())
             if not search.get("success"):
-                return ([], None)
+                return None
             new_token = search.get("new_token") or None
             _log_debug("[cloudsaver.search] raw_data", search.get("data"))
             results = cs.clean_search_results(search.get("data"), keyword=keyword.lower())
             _log_debug("[cloudsaver.search] cleaned_results", {"count": len(results), "items": results[:20]})
             return (results, new_token)
         except Exception:
-            return ([], None)
+            return None
 
-    def ps_search():
-        try:
-            if not rows["pansou"].enabled:
-                return []
-            server = str(cfg_ps.get("server") or "").strip()
-            if not server:
-                return []
-            ps = PanSouClient(server)
-            return ps.search(keyword.lower(), refresh=deep == 1, drive_type=dt_filter, aggregate=aggregate)
-        except Exception:
-            return []
+    def filter_batch(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
+        return _filter_suggestions(
+            db, items, keyword=keyword, dt_filter=dt_filter,
+            filter_invalid=filter_invalid, filter_keywords=filter_keywords, exclude_keywords=exclude_keywords,
+            filter_mode=filter_mode, exclude_mode=exclude_mode, date_from=date_from,
+        )
 
     search_results: list[dict[str, Any]] = []
     new_token: str | None = None
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        futures = [executor.submit(cs_search), executor.submit(ps_search)]
-        for fut in as_completed(futures):
-            try:
-                r = fut.result()
-            except Exception:
-                continue
-            if isinstance(r, tuple):
-                items, tok = r
-                if tok:
-                    new_token = str(tok)
-                if isinstance(items, list):
-                    search_results.extend([x for x in items if isinstance(x, dict)])
-                continue
-            if isinstance(r, list):
-                search_results.extend([x for x in r if isinstance(x, dict)])
+    seen: set[str] = set()
+    messages: list[str] = []
+
+    def deliver(batch):
+        if cancelled and cancelled.is_set():
+            return
+        items = [dict(x) for x in batch]
+        if not on_batch:
+            search_results.extend(items)
+            return
+        fresh = [x for x in items if str(x.get('shareurl') or '').strip() not in seen]
+        seen.update(str(x.get('shareurl') or '').strip() for x in fresh)
+        filtered, msg = filter_batch(fresh) if fresh else ([], None)
+        search_results.extend(filtered)
+        if msg and msg not in messages:
+            messages.append(msg)
+        on_batch(filtered, msg)
+
+    _update_search_cache_ttl()
+    with _search_cache_lock:
+        cached = _search_cache.get(cache_key)
+        if cached is None:
+            flight = _search_flights.get(cache_key)
+            leader = flight is None or flight.is_set()
+            if leader:
+                flight = _search_flights[cache_key] = _SearchFlight(cancelled)
+            else:
+                flight.clients.append(cancelled)
+
+    if cached is not None:
+        for batch in cached:
+            deliver(batch)
+    elif not leader:
+        flight.follow(cancelled, deliver)
+    else:
+        complete = False
+        try:
+            failed = False
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                cs_future = executor.submit(cs_search) if cs_enabled else None
+                pending = {cs_future} if cs_future else set()
+                if server:
+                    batches = PanSouClient(server).search_batches(
+                        keyword.lower(), refresh=deep == 1, drive_type=dt_filter,
+                        aggregate=aggregate, recheck_delay_seconds=recheck_delay, cancelled=flight,
+                    )
+                    first = executor.submit(next, batches, None)
+                    pending.add(first)
+                while pending and not flight.is_set():
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        if fut.exception() is not None or fut.result() is None:
+                            failed = True
+                            continue
+                        if fut is cs_future:
+                            items, new_token = fut.result()
+                        else:
+                            items = fut.result()
+                            if fut is first and recheck_delay:
+                                pending.add(executor.submit(next, batches, None))
+                        items = [x for x in items if isinstance(x, dict)]
+                        with _search_cache_lock:
+                            flight.batches.append(items)
+                            _search_cache_lock.notify_all()
+                        deliver(items)
+            complete = not failed and not flight.is_set()
+        finally:
+            with _search_cache_lock:
+                if _search_flights.get(cache_key) is flight:
+                    del _search_flights[cache_key]
+                    if complete:
+                        _search_cache[cache_key] = tuple(flight.batches)
+                flight.done = True
+                _search_cache_lock.notify_all()
+
+    if new_token:
+        cfg_cs["token"] = new_token
+        rows["cloudsaver"].config_json = _dumps(cfg_cs)
+        db.flush()
+    if on_batch:
+        filtered, message = search_results, "; ".join(messages) or None
+    else:
+        filtered, message = filter_batch(search_results)
+    return (filtered, bool(new_token), message)
+
+
+def _filter_suggestions(
+    db: Session, search_results: list[dict[str, Any]], *, keyword: str,
+    dt_filter: str | None, filter_invalid: bool,
+    filter_keywords: list[str], exclude_keywords: list[str],
+    filter_mode: str, exclude_mode: str, date_from: str,
+) -> tuple[list[dict[str, Any]], str | None]:
 
     results: list[dict[str, Any]] = []
     link_set: set[str] = set()
@@ -832,13 +953,6 @@ def fetch_task_suggestions(
         ]
         keyword_removed = before_count - len(results)
 
-    token_updated = False
-    if new_token:
-        cfg_cs["token"] = new_token
-        rows["cloudsaver"].config_json = _dumps(cfg_cs)
-        db.flush()
-        token_updated = True
-
     enabled_drive_types = set(
         str(x or "").strip()
         for x in db.execute(
@@ -850,13 +964,9 @@ def fetch_task_suggestions(
     enabled_drive_types = {_normalize_drive_type(x) for x in enabled_drive_types}
     enabled_drive_types = {x for x in enabled_drive_types if x}
     if not enabled_drive_types:
-        return ([], token_updated, "没有可用的网盘账号（enabled=true 且 runtime_status=active），已隐藏不支持的资源")
-    if aggregate_all:
-        enabled_drive_types.intersection_update(AGGREGATE_DRAMA_DRIVES)
-        if not enabled_drive_types:
-            return ([], token_updated, "没有可用的 115 或夸克网盘账号")
-    elif dt_filter and dt_filter not in enabled_drive_types:
-        return ([], token_updated, f"指定网盘类型没有可用账号：{dt_filter}")
+        return ([], "没有可用的网盘账号（enabled=true 且 runtime_status=active），已隐藏不支持的资源")
+    if dt_filter and dt_filter not in enabled_drive_types:
+        return ([], f"指定网盘类型没有可用账号：{dt_filter}")
 
     filtered: list[dict[str, Any]] = []
     removed_by_accounts = 0
@@ -869,7 +979,7 @@ def fetch_task_suggestions(
         if not dt or str(dt) not in enabled_drive_types:
             removed_by_accounts += 1
             continue
-        if dt_filter and not aggregate_all and str(dt) != dt_filter:
+        if dt_filter and str(dt) != dt_filter:
             removed_by_drive_type += 1
             continue
         name = item.get("taskname") if item.get("taskname") else item.get("content", "")
@@ -880,9 +990,7 @@ def fetch_task_suggestions(
     msg_parts: list[str] = []
     if keyword_removed:
         msg_parts.append(f"已过滤不含关键词：{keyword_removed} 条")
-    if aggregate_all:
-        msg_parts.append("已限定网盘类型：115、夸克")
-    elif dt_filter:
+    if dt_filter:
         msg_parts.append(f"已限定网盘类型：{dt_filter}")
     elif removed_by_accounts:
         msg_parts.append(f"已按可用网盘账号过滤：{', '.join(sorted(enabled_drive_types))}")
@@ -944,7 +1052,4 @@ def fetch_task_suggestions(
             extra = f"时间过滤：{removed} 条"
             message = f"{message}; {extra}" if message else extra
 
-    result = (filtered, token_updated, message)
-    with _search_cache_lock:
-        _search_cache[cache_key] = result
-    return result
+    return filtered, message

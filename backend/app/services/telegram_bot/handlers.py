@@ -538,11 +538,6 @@ def _display_datetime(value: Any) -> str:
         return raw
 
 
-def _is_video_preview_item(item: dict[str, Any]) -> bool:
-    name = str(item.get("file_name") or item.get("name") or "").strip().lower()
-    return bool(re.search(r"\.(mp4|mkv|mov|m4v|avi|mpeg|ts|flv|wmv|webm|cas)$", name))
-
-
 @dataclass
 class TelegramBotHandler:
     client: TelegramBotClient
@@ -1003,6 +998,7 @@ class TelegramBotHandler:
             "ignore_extension": bool(_get_nested(draft, "ignore_extension")) if _get_nested(draft, "ignore_extension") is not None else None,
             "tmdb_id": tmdb_id,
             "tmdb_media_type": str(_get_nested(draft, "tmdb_media_type") or "").strip() or None,
+            "addition": draft.get("addition") or {},
         }
 
     def _decorate_task_draft(self, draft: dict[str, Any], *, ctx: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1013,42 +1009,6 @@ class TelegramBotHandler:
         _set_nested(payload, "__magic_rule_label__", _magic_rule_binding_label(payload))
         _set_nested(payload, "__tmdb_label__", _tmdb_binding_label(payload))
         return payload
-
-    def _auto_resolve_task_share_folder(self, db: Session, draft: dict[str, Any]) -> str | None:
-        shareurl = str(_get_nested(draft, "shareurl") or "").strip()
-        if not shareurl:
-            return None
-        root_shareurl = _task_shareurl(shareurl, "0")
-        current_shareurl = shareurl
-        chosen_account = str(_get_nested(draft, "account_name") or "").strip() or None
-        preview_kwargs = self._task_preview_kwargs(draft)
-        last_items: list[dict[str, Any]] = []
-        for _depth in range(12):
-            current_fid = _extract_task_share_fid(current_shareurl)
-            payload = self._actions(db).preview_task_share(
-                shareurl=root_shareurl,
-                account_name=chosen_account,
-                pdir_fid=current_fid or None,
-                max_items=50,
-                **preview_kwargs,
-            )
-            items = list(payload.get("items") or [])
-            last_items = items
-            files = [x for x in items if not bool(x.get("is_dir"))]
-            dirs = [x for x in items if bool(x.get("is_dir"))]
-            if any(_is_video_preview_item(x) for x in files):
-                return str(payload.get("resolved_shareurl") or current_shareurl).strip() or current_shareurl
-            if len(dirs) == 1 and not files:
-                current_shareurl = _task_shareurl(root_shareurl, str(dirs[0].get("fid") or ""))
-                continue
-            if len(dirs) > 1 and not files:
-                picked = sorted(dirs, key=lambda x: _to_sort_ts(x.get("updated_at")), reverse=True)[0]
-                current_shareurl = _task_shareurl(root_shareurl, str(picked.get("fid") or ""))
-                continue
-            break
-        if any(_is_video_preview_item(x) for x in last_items if not bool(x.get("is_dir"))):
-            return current_shareurl
-        return None
 
     def _apply_task_share_autofill(
         self,
@@ -1075,9 +1035,7 @@ class TelegramBotHandler:
         if suggested_taskname and not str(_get_nested(draft, "taskname") or "").strip():
             _set_nested(draft, "taskname", suggested_taskname)
         _set_nested(draft, "shareurl", resolved_shareurl)
-        auto_resolved_shareurl = self._auto_resolve_task_share_folder(db, draft) or resolved_shareurl
-        _set_nested(draft, "shareurl", auto_resolved_shareurl)
-        _set_nested(draft, "__share_folder_label__", _share_folder_label(auto_resolved_shareurl))
+        _set_nested(draft, "__share_folder_label__", _share_folder_label(resolved_shareurl))
         return draft, str(info.get("preview_message") or "").strip() or None
 
     def _show_task_share_browser(self, db: Session, chat_id: int, *, message_id: int | None = None) -> None:
@@ -1108,7 +1066,7 @@ class TelegramBotHandler:
         rows: list[list[dict[str, str]]] = []
         lines: list[str] = []
         current_folder_label = _share_folder_label(current_shareurl, stack)
-        dir_items = [x for x in items if bool(x.get("is_dir"))]
+        dir_items = [x for x in items if x.get('is_dir') and not x.get('filtered_by_year') and not x.get('filtered_by_folder')]
         lines = [
             "选择分享目录",
             f"目录: {current_folder_label}",
@@ -1116,7 +1074,11 @@ class TelegramBotHandler:
         ]
         if stack:
             rows.append([button("⬆️ 上一级", "brw", "share", "up")])
-        rows.append([button("✅ 选择当前目录", "brw", "share", "sel"), button("🔄 刷新", "brw", "share", "refresh")])
+        blocked = payload.get('year_filter_reason') or payload.get('folder_filter_reason')
+        if blocked:
+            lines.append(str(blocked))
+        else:
+            rows.append([button("✅ 选择当前目录", "brw", "share", "sel"), button("🔄 刷新", "brw", "share", "refresh")])
         for idx, item in enumerate(dir_items):
             rows.append([button(f"[DIR] {str(item.get('name') or '')[:26]}", "brw", "share", "open", idx)])
         preview_items = items[:12]
@@ -1124,6 +1086,9 @@ class TelegramBotHandler:
             lines.append("")
             lines.append("当前目录内容")
             for item in preview_items:
+                if reason := item.get('filter_reason'):
+                    lines.append(f"× {_short_link_text(item.get('name') or '-', 36)} · {reason}")
+                    continue
                 if bool(item.get("is_dir")):
                     count = int(item.get("children_count") or item.get("include_items") or 0) or None
                     suffix = f" · {count} 项" if count is not None else ""
@@ -1826,7 +1791,10 @@ class TelegramBotHandler:
             self._edit_or_send(chat_id, "\n".join(lines), message_id=message_id, reply_markup=keyboard([[button("📌 返回任务详情", "tsk", "detail", task_id)], [button("🏠 首页", "home")]]))
         elif action == "delete":
             task_id = int(parts[1])
-            self._edit_or_send(chat_id, f"⚠️ 确认删除任务 #{task_id} 吗？", message_id=message_id, reply_markup=keyboard([[button("🗑️ 确认删除", "confirm", "taskdel", task_id)], [button("✖️ 取消", "tsk", "detail", task_id)]]))
+            prompt = f"⚠️ 确认删除任务 #{task_id} 吗？"
+            if self._actions(db).get_task_detail(task_id).get('task_type') == 'drama':
+                prompt += "\n将删除执行记录、进度、快照、待清理记录和独占的同步任务、同步记录及 TMDB 缓存。不可撤销。\n共用数据、网盘和本地文件及目录会保留。"
+            self._edit_or_send(chat_id, prompt, message_id=message_id, reply_markup=keyboard([[button("🗑️ 确认删除", "confirm", "taskdel", task_id)], [button("✖️ 取消", "tsk", "detail", task_id)]]))
 
     def _dispatch_sync(self, db: Session, chat_id: int, message_id: int, parts: list[str]) -> None:
         session = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)

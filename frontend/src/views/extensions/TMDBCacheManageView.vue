@@ -9,6 +9,7 @@ import {
   fetchTMDBCacheStatus,
   patchTMDBCacheScheduler,
   purgeTMDBCache,
+  purgeUnlinkedTMDBCache,
   refreshLinkedTasks,
   refreshTMDBCache,
   setTMDBCacheTTL,
@@ -66,6 +67,7 @@ const cronPreviewVisible = ref(false)
 const tools = reactive({
   refreshingLinked: false,
   purging: false,
+  purgingUnlinked: false,
   enabledOnly: true,
   maxItems: 200,
   force: true,
@@ -251,6 +253,25 @@ async function runRefreshLinkedTasks() {
     openActionDialog({ icon: 'error', title: '刷新失败', subTitle: e?.message || '执行失败' })
   } finally {
     tools.refreshingLinked = false
+  }
+}
+
+async function runUnlinkedPurge() {
+  if (!canWrite.value || tools.purgingUnlinked) return
+  const confirmed = await ElMessageBox.confirm(
+    '将删除所有语言中未被任何任务引用的缓存，包括未过期的缓存，不受当前筛选条件限制。已停用任务引用的缓存也会保留。',
+    '清理未关联缓存？',
+    { type: 'warning', confirmButtonText: '确认清理', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger' },
+  ).catch(() => false)
+  if (!confirmed) return
+  tools.purgingUnlinked = true
+  try {
+    const { deleted } = await purgeUnlinkedTMDBCache()
+    ElMessage.success(`已清理 ${deleted} 条未关联缓存`)
+    list.page = 1
+    await loadList()
+  } finally {
+    tools.purgingUnlinked = false
   }
 }
 
@@ -534,6 +555,9 @@ onMounted(refreshAll)
             <el-checkbox v-model="query.expiredOnly">仅过期</el-checkbox>
             <el-button :loading="list.loading" @click="onSearch">查询</el-button>
             <el-button text :disabled="list.loading" @click="resetFilters">重置</el-button>
+            <el-button v-if="canWrite" type="danger" plain :loading="tools.purgingUnlinked" :disabled="list.loading || tools.purging" @click="runUnlinkedPurge">
+              一键清理未关联缓存
+            </el-button>
           </div>
 
           <el-table

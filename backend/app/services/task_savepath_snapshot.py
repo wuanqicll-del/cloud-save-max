@@ -166,7 +166,8 @@ def resolve_saved_latest_progress(
 
     # 加载重命名规则
     from app.extensions.runtime.magic_rename import MagicRename
-    from app.services.drama_share_consecutive import _extract_episode
+    from app.services.drama_share_consecutive import _extract_episode, standard_episode
+    from app.services.drama_share_autoupdate import auto_update_enabled
     from app.services.tmdb_rename import TMDB_MODE, get_rename_mode
     task_pattern = str(getattr(task, "pattern", "") or "").strip()
     task_replace = str(getattr(task, "replace", "") or "").strip()
@@ -177,7 +178,8 @@ def resolve_saved_latest_progress(
     except Exception:
         addition_data = {}
     extra = json.loads(task.extra_json or '{}')
-    if extra.get('aggregate') or (isinstance(addition_data, dict) and get_rename_mode(addition_data) == TMDB_MODE):
+    tmdb_rename = isinstance(addition_data, dict) and get_rename_mode(addition_data) == TMDB_MODE
+    if extra.get('aggregate') or tmdb_rename:
         # TMDB 模式：读取同一份对照结果，保证进度集号一致
         from app.extensions.runtime.rename_engine import build_rename_engine
 
@@ -204,6 +206,9 @@ def resolve_saved_latest_progress(
             mr._resolved_replace = task_replace
         except Exception:
             mr = None
+    numbered_only = not extra.get('aggregate') and not tmdb_rename and auto_update_enabled(extra) and not (
+        getattr(mr, '_resolved_pattern', None) and getattr(mr, '_resolved_replace', None)
+    )
     best_key: tuple[int, int] | None = None
     best_name: str | None = None
     for item in files:
@@ -212,8 +217,7 @@ def resolve_saved_latest_progress(
         name = str(item.get("file_name") or "").strip()
         if not name or not _is_video_name(name):
             continue
-        # 用重命名规则提取集数
-        season, episode = _extract_episode(name, mr=mr)
+        season, episode = (standard_episode(name) or (None, None)) if numbered_only else _extract_episode(name, mr=mr)
         if season is None or episode is None:
             continue
         try:

@@ -21,6 +21,10 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
             lines.append(aggregate_failure(task.taskname, '转存', reason))
         else:
             lines.append(f'❌《{task.taskname}》执行失败：\n{reason}')
+    suspects = getattr(execution, '_suspect_folders', None)
+    if suspects:
+        lines.append(f'⚠️《{task.taskname}》发现疑似假资源，已过滤 {len(suspects)} 个文件夹：')
+        lines.extend(f'• {notice}' for notice in suspects)
     skips = getattr(execution, '_tmdb_skips', None)
     if skips:
         title = 'TMDB 对照' if lines else f'⚠️《{task.taskname}》TMDB 对照'

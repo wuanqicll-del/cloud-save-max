@@ -1,5 +1,5 @@
 export const sizeExample = '如：3g, 1.5g, 800m'
-export const sizeHint = '单个大小可写 100m、2g 或 100MB。多档用逗号分隔，从最大值开始，未追平再降档。'
+export const sizeHint = '多档用逗号分隔，如 3g, 2g, 800m。每集选能达到的最高档，低于最低档则跳过。'
 
 export function sizeError(value: unknown) {
   const text = String(value ?? '').trim()

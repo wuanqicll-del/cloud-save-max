@@ -3,6 +3,7 @@ export type ResourceSearchSourceKey = 'cloudsaver' | 'pansou'
 export type ResourceSearchSourceItem = {
   key: ResourceSearchSourceKey
   enabled: boolean
+  recheck_delay_seconds?: number | null
   server?: string | null
   username?: string | null
   password?: string | null
@@ -31,4 +32,3 @@ export type TaskSuggestionResponse = {
   data: TaskSuggestionItem[]
   message?: string | null
 }
-

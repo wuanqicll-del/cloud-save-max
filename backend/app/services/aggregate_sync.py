@@ -16,7 +16,7 @@ from app.db.session import SessionLocal
 from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.sync_executor import (
-    Endpoint, SyncExecutor, copy_task_lists, copy_task_name, get_openlist_task_outcome, missing_copy_task,
+    Endpoint, SyncExecutor, copy_task_lists, copy_task_name, get_openlist_task_outcome, missing_copy_task, retry_sync_write,
 )
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
@@ -24,7 +24,6 @@ from app.models.sync_task import SyncTask
 from app.models.sync_task_lock import SyncTaskLock
 from app.models.task import Task
 from app.services.aggregate_plan import queue_version, reset_version
-from app.services.drama_sizes import caught_up, task_sizes
 from app.services.notifications.sender import send_runtime
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, aggregate_failure
 from app.services.task_savepath_snapshot import capture_and_upsert_snapshot
@@ -37,23 +36,12 @@ _refresh_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='drama-prog
 logger = logging.getLogger(__name__)
 
 
-def _transfer_state(steps, scheduled):
-    state = {'stage': 'transfer', 'files': {}, 'primary': []}
-    if steps:
-        state['size_steps'] = steps
-        state['scheduled'] = scheduled
-    return state
-
-
-def claim(db, task, *, queued=False, scheduled=False):
+def claim(db, task, *, queued=False):
     raw = task.extra_json
     extra = json.loads(raw)
     if extra.get('aggregate_sync_paused'):
         return None
-    if _KEY not in extra:
-        steps = task_sizes(task)
-        extra[_KEY] = _transfer_state(steps if len(steps) > 1 else [], scheduled)
-    state = extra[_KEY]
+    state = extra.setdefault(_KEY, {'stage': 'transfer', 'files': {}, 'primary': []})
     if state.get('status') == 'running':
         return None
     state.update(status='running', message='', attempt_id=uuid4().hex)
@@ -76,21 +64,11 @@ def checkpoint(db, task, state):
     db.commit()
 
 
-def finish_round(db, task, state):
-    steps = state.get('size_steps', [])
-    if len(steps) > 1:
-        db.refresh(task, ['enabled'])
+def finish_batch(db, task):
     extra = json.loads(task.extra_json)
-    if len(steps) > 1 and task.enabled and not extra.get('aggregate_sync_paused') and not caught_up(db, task):
-        # Replace the completed manifest without opening a gap for a competing scheduled start.
-        next_state = _transfer_state(steps[1:], state['scheduled'])
-        next_state.update(status='running', message='', attempt_id=uuid4().hex)
-        checkpoint(db, task, next_state)
-        return next_state
     if extra.get('allow_once'):
         task.enabled = False
     checkpoint(db, task, None)
-    return None
 
 
 def recover_interrupted(db):
@@ -149,7 +127,7 @@ def _has_batch(expected, actual):
     return all(name in actual and (not size or size == actual[name]) for name, size in expected.items())
 
 
-def _verify(db, task, sync, executor, state):
+def _verify(db, task, sync, executor, state, progress):
     if state['stage'] == 'library':
         return
     if state['stage'] == 'download':
@@ -162,11 +140,11 @@ def _verify(db, task, sync, executor, state):
         actual = {f['file_name']: f.get('size') for f in json.loads(snapshot.files_json)}
         if _has_batch(state['files'], actual):
             from app.extensions.runtime.task_executor import update_file_min_date
-            update_file_min_date(db, task, snapshot, logger.info)
+            update_file_min_date(db, task, snapshot, logger.info, progress)
     return _has_batch(state['files'], actual)
 
 
-def _remote_pending(executor, ids, *, resume=None):
+def _remote_pending(executor, ids, *, resume=None, reset=False):
     if not ids:
         return False
     client = executor._get_openlist_client()
@@ -175,9 +153,11 @@ def _remote_pending(executor, ids, *, resume=None):
         try:
             info = client.task_info('copy', tid).get('data')
         except Exception as exc:
-            if resume and missing_copy_task(exc):
+            if (resume or reset) and missing_copy_task(exc):
                 missing.add(tid)
                 continue
+            if reset:
+                raise
             rows = client.task_done('copy').get('data') or []
             if isinstance(rows, dict):
                 rows = rows.get('tasks') or rows.get('items') or rows.get('content') or []
@@ -190,7 +170,8 @@ def _remote_pending(executor, ids, *, resume=None):
         if any(get_openlist_task_outcome(row) not in ('success', 'failed') for row in listed.values()):
             return True
         missing.difference_update(listed)
-        if missing:
+        # Reset only abandons the batch. Resuming still requires proof of delivery.
+        if missing and resume:
             resume(missing)
     return False
 
@@ -228,7 +209,7 @@ def reset_pending(db, task, version):
         raise bad_request('AGGREGATE_CHANGED', '当前批次已变化或不可重置，请刷新后确认')
 
     try:
-        pending = _remote_pending(SyncExecutor(db), state.get('copy_ids'))
+        pending = _remote_pending(SyncExecutor(db), state.get('copy_ids'), reset=True)
     except Exception as exc:
         raise bad_request('AGGREGATE_REMOTE_UNKNOWN', '无法确认 OpenList 复制状态，已保留进度，请稍后重试') from exc
     if pending:
@@ -246,8 +227,8 @@ def reset_pending(db, task, version):
         raise bad_request('AGGREGATE_BUSY', '关联同步正在运行或进度已变化，请刷新后重试')
 
 
-def submit(task_id, version, *, notify_failure=True):
-    _pool.submit(_run, task_id, version, notify_failure=notify_failure)
+def submit(task_id, version, *, notify_failure=True, progress=None):
+    _pool.submit(_run, task_id, version, notify_failure=notify_failure, progress=progress)
 
 
 def leave_queue(db, task, version, *, cancel):
@@ -265,7 +246,7 @@ def leave_queue(db, task, version, *, cancel):
     return extra if changed else None
 
 
-def _run(task_id, version, *, notify_failure=True):
+def _run(task_id, version, *, notify_failure=True, progress=None):
     with SessionLocal() as db:
         task = db.get(Task, task_id)
         if task is None:
@@ -275,6 +256,10 @@ def _run(task_id, version, *, notify_failure=True):
             return
         db.commit()
         state = extra[_KEY]
+        if progress is None and state['stage'] != 'library':
+            # A standalone retry from the sync card has no parent drama run.
+            from app.services.drama_update_progress import load_aired_progress
+            progress = load_aired_progress(db, task)
 
         def started(execution):
             state.update(execution_id=execution.id, copy_ids=[])
@@ -338,7 +323,7 @@ def _run(task_id, version, *, notify_failure=True):
                     checkpoint(db, task, state)
                     return
                 # Reconcile a committed result after a restart, without submitting it twice.
-                if not complete or (index < 2 and not _verify(db, task, sync, executor, state)):
+                if not complete or (index < 2 and not _verify(db, task, sync, executor, state, progress)):
                     try:
                         result = executor.run_sync_task(sync, on_started=started, on_copy_tasks=submitted, notify_failure=False,
                                                         drama_uids=[task.task_uid], aggregate_batch=state,
@@ -353,11 +338,11 @@ def _run(task_id, version, *, notify_failure=True):
                         raise RuntimeError(result.message or '同步未成功')
                     state.pop('copy_ids', None)
                     state.pop('copy_names', None)
-                    if index < 2 and not _verify(db, task, sync, executor, state):
+                    if index < 2 and not _verify(db, task, sync, executor, state, progress):
                         raise RuntimeError('目标目录未完整收到本批文件，已停止后续步骤')
                 if stage == 'library':
-                    next_state = finish_round(db, task, state)
-                    break
+                    finish_batch(db, task)
+                    return
                 state.update(stage=_STAGES[index + 1], execution_id=None, copy_ids=[])
                 state.pop('copy_names', None)
                 checkpoint(db, task, state)
@@ -373,7 +358,13 @@ def _run(task_id, version, *, notify_failure=True):
                 state.update(status='waiting', message='已手动停止，下次执行时核对并续接')
             else:
                 state.update(status='failed', message='本阶段未完成，下次执行时重试')
-            checkpoint(db, task, state)
+
+            def save_interruption():
+                current = json.loads(task.extra_json or '{}').get(_KEY) or {}
+                if current.get('attempt_id') == version and current.get('status') == 'running':
+                    checkpoint(db, task, state)
+
+            retry_sync_write(db, save_interruption)
             if notify_failure and not stopped:
                 try:
                     label = {'download': '下载', 'upload': '上传', 'library': '入库'}.get(state['stage'], '同步')
@@ -383,7 +374,3 @@ def _run(task_id, version, *, notify_failure=True):
                 except Exception:
                     logger.exception('聚合异常通知发送失败 task_id=%s', task_id)
             return
-
-        if next_state:
-            from app.extensions.runtime.aggregate_drama import continue_after_library
-            continue_after_library(db, task, next_state)

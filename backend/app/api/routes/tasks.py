@@ -1,9 +1,9 @@
+import asyncio
 import json
 import logging
-import os
 import queue
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Request
@@ -156,6 +156,39 @@ def _load_tmdb_status_map(db: Session, items: list[object]) -> dict[tuple[str, i
     return out
 
 
+def _parse_tmdb_payload(payload: str | None) -> dict[str, object] | None:
+    try:
+        parsed = json.loads(payload) if payload else None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _tmdb_ended(status: str | None, details: dict[str, object] | None) -> bool:
+    if not status:
+        return False
+    if status in ("Ended", "Canceled"):
+        return True
+    # Missing scheduling data must not cause a bulk stop.
+    if not details or "next_episode_to_air" not in details or details["next_episode_to_air"] is not None:
+        return False
+    last = details.get("last_episode_to_air")
+    seasons = details.get("seasons")
+    if not isinstance(last, dict) or last.get("episode_type") != "finale" or not isinstance(seasons, list):
+        return False
+    latest = max(
+        (s["season_number"] for s in seasons if isinstance(s, dict) and type(s.get("season_number")) is int),
+        default=0,
+    )
+    if latest <= 0 or last.get("season_number") != latest:
+        return False
+    try:
+        aired = date.fromisoformat(str(last.get("air_date")))
+    except ValueError:
+        return False
+    return aired <= datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
 def _load_tmdb_payload_map(db: Session, items: list[object]) -> dict[tuple[str, int], dict[str, object] | None]:
     keys: list[tuple[str, int]] = []
     seen: set[tuple[str, int]] = set()
@@ -195,14 +228,7 @@ def _load_tmdb_payload_map(db: Session, items: list[object]) -> dict[tuple[str, 
         key = (str(mt or "").strip().lower(), int(tid))
         if key in out:
             continue
-        if not payload:
-            out[key] = None
-            continue
-        try:
-            parsed = json.loads(payload)
-        except Exception:
-            parsed = None
-        out[key] = parsed if isinstance(parsed, dict) else None
+        out[key] = _parse_tmdb_payload(payload)
     return out
 
 
@@ -273,7 +299,10 @@ def _task_out(
     if key is not None:
         tmdb_status = tmdb_status_map.get(key) if isinstance(tmdb_status_map, dict) else _get_tmdb_status(db, key[0], key[1])
         if key[0] == "tv" and tmdb_status is not None:
-            tmdb_is_ended = tmdb_status in ("Ended", "Canceled")
+            if tmdb_payload_map is None and item.task_type == "drama":
+                tmdb_payload_map = _load_tmdb_payload_map(db, [item])
+            details = tmdb_payload_map.get(key) if tmdb_payload_map and item.task_type == "drama" else None
+            tmdb_is_ended = _tmdb_ended(tmdb_status, details)
         if (
             key[0] == "tv"
             and str(getattr(item, "task_type", "") or "") == "drama"
@@ -403,11 +432,54 @@ def list_magic_regex(db: Session = Depends(get_db)) -> MagicRegexOut:
     return MagicRegexOut(rules=rules)
 
 
-@router.get("/suggestions", response_model=TaskSuggestionListOut, dependencies=[Depends(require_permissions(TASK_READ))])
-def get_task_suggestions(q: str = "", d: int = 0, drive_type: str = "", sf: str = "", se: str = "", df: str = "", sfm: str = "", sem: str = "", show_blocked: bool = False, db: Session = Depends(get_db)) -> TaskSuggestionListOut:
+async def _suggestion_events(options: dict):
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+    cancelled = threading.Event()
+
+    def run():
+        sent = False
+
+        def send(items, message):
+            nonlocal sent
+            if cancelled.is_set():
+                return
+            batch = TaskSuggestionListOut(data=items, message=message)
+            loop.call_soon_threadsafe(events.put_nowait, batch.model_dump_json())
+            sent = True
+
+        try:
+            with SessionLocal() as db:
+                items, changed, message = fetch_task_suggestions(db, **options, on_batch=send, cancelled=cancelled)
+                if changed:
+                    db.commit()
+                if not sent:
+                    send(items, message)
+        except Exception:
+            error = TaskSuggestionListOut(success=False, message="搜索未完成，请重试")
+            loop.call_soon_threadsafe(events.put_nowait, error.model_dump_json())
+        finally:
+            loop.call_soon_threadsafe(events.put_nowait, None)
+
+    worker = loop.run_in_executor(None, run)
     try:
-        dt = str(drive_type or "").strip() or None
-        items, changed, msg = fetch_task_suggestions(db, keyword=q, deep=d, drive_type=dt, search_filter=sf, search_exclude=se, search_date_from=df, search_filter_mode=sfm, search_exclude_mode=sem)
+        while (event := await events.get()) is not None:
+            yield f"data: {event}\n\n"
+        await worker
+        yield "data: [DONE]\n\n"
+    finally:
+        cancelled.set()
+
+
+@router.get("/suggestions", response_model=TaskSuggestionListOut, dependencies=[Depends(require_permissions(TASK_READ))])
+def get_task_suggestions(q: str = "", d: int = 0, drive_type: str = "", sf: str = "", se: str = "", df: str = "", sfm: str = "", sem: str = "", show_blocked: bool = False, db: Session = Depends(get_db), stream: bool = False) -> TaskSuggestionListOut | StreamingResponse:
+    options = dict(keyword=q, deep=d, drive_type=drive_type.strip() or None, search_filter=sf, search_exclude=se,
+                   search_date_from=df, search_filter_mode=sfm, search_exclude_mode=sem)
+    if stream:
+        return StreamingResponse(_suggestion_events(options), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    try:
+        items, changed, msg = fetch_task_suggestions(db, **options)
         if changed:
             db.commit()
         # 标记屏蔽分享者（不过滤，只标记）
@@ -557,31 +629,30 @@ def post_stop_completed_drama_tasks(request: Request, current: CurrentUser = Dep
         )
         .scalar_one()
     )
-    ended_statuses = ["Ended", "Canceled"]
-    matched_ids = (
-        db.execute(
-            select(Task.id)
-            .join(
-                TMDBMediaCache,
-                and_(
-                    TMDBMediaCache.media_type == Task.tmdb_media_type,
-                    TMDBMediaCache.tmdb_id == Task.tmdb_id,
-                    TMDBMediaCache.language == language,
-                    TMDBMediaCache.poster_language == poster_language,
-                ),
-            )
-            .where(
-                Task.task_type == "drama",
-                Task.enabled.is_(True),
-                Task.tmdb_id.is_not(None),
-                Task.tmdb_media_type == "tv",
-                TMDBMediaCache.status.in_(ended_statuses),
-            )
-            .order_by(Task.id.desc())
+    candidates = db.execute(
+        select(Task.id, TMDBMediaCache.status, TMDBMediaCache.payload_json)
+        .join(
+            TMDBMediaCache,
+            and_(
+                TMDBMediaCache.media_type == Task.tmdb_media_type,
+                TMDBMediaCache.tmdb_id == Task.tmdb_id,
+                TMDBMediaCache.language == language,
+                TMDBMediaCache.poster_language == poster_language,
+            ),
         )
-        .scalars()
-        .all()
+        .where(
+            Task.task_type == "drama",
+            Task.enabled.is_(True),
+            Task.tmdb_id.is_not(None),
+            Task.tmdb_media_type == "tv",
+        )
+        .order_by(Task.id.desc())
+        .execution_options(yield_per=20)
     )
+    matched_ids = [
+        task_id for task_id, status, payload in candidates
+        if _tmdb_ended((status or "").strip(), _parse_tmdb_payload(payload))
+    ]
 
     stopped = 0
     if matched_ids:
@@ -750,7 +821,7 @@ def patch_task_status(request: Request, task_id: int, payload: TaskStatusIn, cur
 
 @router.delete('/{task_id:int}', dependencies=[Depends(require_permissions(TASK_WRITE))])
 def delete_task_by_id(request: Request, task_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    delete_task(db, task_id)
+    delete_task(db, task_id, can_write_sync=SYNC_WRITE in current.permissions)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='task.delete', target_type='task', target_id=str(task_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return {'ok': True}
@@ -960,11 +1031,11 @@ def post_run_task_stream_by_payload(request: Request, payload: TaskCreateIn, cur
                         if payload_sync_uids:
                             trigger_sync_tasks_by_sync_uids(list(payload_sync_uids), source="api.tasks.run.stream.preview")
                         # 已保存任务走关联链路：根据 shareurl 查找真实 uid
-                        elif task_uid_for_sync.startswith("preview-"):
+                        elif task_uid_for_sync.startswith("preview-") and str(payload.shareurl or '').strip():
                             existing = wdb.execute(select(Task.task_uid).where(Task.shareurl == str(payload.shareurl or "").strip())).scalars().first()
                             if existing:
                                 trigger_linked_sync_tasks_async([str(existing)], source="api.tasks.run.stream.preview")
-                        elif task_uid_for_sync:
+                        elif task_uid_for_sync and not task_uid_for_sync.startswith('preview-'):
                             trigger_linked_sync_tasks_async([task_uid_for_sync], source="api.tasks.run.stream.preview")
                 q.put(
                     (
@@ -1071,6 +1142,8 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     adapter = manager.get_adapter_for_task(task_payload, allow_inactive=True)
     if adapter is None:
         raise not_found('DRIVE_ACCOUNT_NOT_FOUND', '没有可用的驱动账号')
+    if payload.aggregate and (drive_type == '115' or adapter.DRIVE_TYPE != drive_type or adapter.account_name != payload.account_name):
+        raise bad_request('AGGREGATE_URL', '分享链接与所选资源网盘不匹配')
     pwd_id, passcode, extracted_pdir_fid, _ = adapter.extract_url(payload.shareurl)
     if not pwd_id:
         raise bad_request('TASK_SHAREURL_INVALID', '无法解析分享链接')
@@ -1091,12 +1164,15 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         message = (token_response or {}).get("message") or "获取分享 token 失败"
         raise bad_request('TASK_SHARE_TOKEN_FAILED', str(message))
     pdir_fid = payload.pdir_fid if payload.pdir_fid is not None else (extracted_pdir_fid or "")
-    from app.services.year_filter import active_filter_year, share_path_year_reason, year_allowed
+    from app.services.drama_filters import ShareFilters
 
-    filter_year = active_filter_year({"year_filter_enabled": payload.year_filter_enabled, "filter_year": payload.filter_year})
-    detail = adapter.get_detail(pwd_id, stoken, pdir_fid or "", fetch_share_full_path=1 if filter_year else 0)
-    data = (detail or {}).get("data") or {}
-    year_filter_reason = share_path_year_reason(data, pdir_fid or "", filter_year)
+    def read(fid, full):
+        response = adapter.get_detail(pwd_id, stoken, fid, fetch_share_full_path=int(full))
+        return (response or {}).get('data')
+
+    filters = ShareFilters(payload.model_dump())
+    data, folder = filters.start(read, pdir_fid or '')
+    branches = filters.priority_branches(read, pdir_fid or '', data, folder)
     if isinstance(data, dict):
         resolved = str(data.get("resolved_pdir_fid") or "").strip()
         if resolved:
@@ -1121,12 +1197,10 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
     dir_filename_list: list[str] = []
     if savepath:
         dest_adapter = None
-        # A Quark share is read through Quark but checked against the primary 115 library.
-        dest_account = account_name
-        if payload.aggregate and drive_type == 'quark' and payload.primary_account_name:
-            dest_account = payload.primary_account_name
+        # Resource shares are checked against the primary 115 library.
+        dest_account = payload.primary_account_name if payload.aggregate else account_name
         account_row = _get_active_account(db, dest_account) if dest_account else None
-        if dest_account != account_name and (not account_row or account_row.drive_type != '115'):
+        if payload.aggregate and (not account_row or account_row.drive_type != '115'):
             raise not_found('DRIVE_ACCOUNT_NOT_FOUND', '115 主账号不存在或不可用')
         if account_row is not None:
             cfg = AdapterRegistry.parse_config_json(account_row.drive_type, account_row.config_json, account_row.cookie)
@@ -1172,10 +1246,9 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 if name:
                     dir_filename_list.append(name)
 
-    from app.extensions.runtime.rename_engine import build_rename_engine, transfer_name
+    from app.extensions.runtime.rename_engine import build_rename_engine
+    from app.services.drama_share_consecutive import render_files
 
-    from app.services.drama_share_autoupdate import _extract_episode_from_file
-    from app.services.drama_share_consecutive import standard_episode
     preview_task_data = {
         'extra': {'aggregate': payload.aggregate},
         "taskname": taskname,
@@ -1186,46 +1259,9 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         "tmdb_id": payload.tmdb_id,
         "tmdb_media_type": payload.tmdb_media_type,
     }
-    # 先只取规则：此时不传文件名，等过滤完成后再做 TMDB 对照
-    pattern_mr = build_rename_engine(db, task_data=preview_task_data, names=[])
-    pattern, replace = pattern_mr.magic_regex_conv(pattern, replace)
-    mr = pattern_mr
-    try:
-        compiled_search = re.compile(pattern, re.IGNORECASE) if pattern else None
-    except re.error as e:
-        raise bad_request("TASK_REGEX_INVALID", f"pattern 正则不合法: {e}")
-    video_exts = {
-        ".mp4",
-        ".mkv",
-        ".avi",
-        ".mov",
-        ".wmv",
-        ".flv",
-        ".webm",
-        ".m4v",
-        ".ts",
-        ".m2ts",
-        ".mpg",
-        ".mpeg",
-        ".3gp",
-        ".cas",
-    }
-
-    def _is_video_name(name: str) -> bool:
-        try:
-            _base, _ext = os.path.splitext(str(name or ""))
-        except Exception:
-            return False
-        return bool(_ext) and _ext.lower() in video_exts
-
-    def _to_ts(v):
-        try:
-            return float(v)
-        except Exception:
-            return None
-
     preview_list: list[dict] = []
-    for raw in raw_items[: payload.max_items]:
+    eligible = []
+    for raw in raw_items:
         fid = _pick_fid(raw)
         file_name = _pick_name(raw)
         if not fid or not file_name:
@@ -1247,241 +1283,47 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
             "file_name_saved": None,
         }
 
-        if year_filter_reason or not year_allowed(file_name, filter_year):
-            item["filtered_by_year"] = True
-            preview_list.append(item)
-            continue
-
-        if is_dir:
-            # 文件夹筛选/过滤检查
-            folder_filter_str = str(payload.folder_filter or "").strip()
-            folder_exclude_str = str(payload.folder_exclude or "").strip()
-            dir_min_date_str = str(payload.dir_min_date or "").strip()
-            folder_priority_str = str(payload.folder_priority or "").strip()
-            folder_priority_mode_str = str(payload.folder_priority_mode or "").strip()
-            if folder_filter_str or folder_exclude_str or dir_min_date_str or folder_priority_str:
-                name_lower = file_name.lower()
-                # 优先级匹配检查
-                if folder_priority_str:
-                    priority_keywords = [w.strip().lower() for w in folder_priority_str.split("|") if w.strip()]
-                    priority_is_any = str(folder_priority_mode_str or "all").strip().lower() == "any"
-                    if priority_keywords:
-                        if priority_is_any:
-                            if any(kw in name_lower for kw in priority_keywords):
-                                item["priority_match"] = True
-                        else:
-                            if all(kw in name_lower for kw in priority_keywords):
-                                item["priority_match"] = True
-                if folder_filter_str:
-                    folder_filter_words = [w.strip().lower() for w in folder_filter_str.split("|") if w.strip()]
-                    folder_filter_is_any = str(payload.folder_filter_mode or "all").strip().lower() == "any"
-                    if folder_filter_words:
-                        if folder_filter_is_any:
-                            if not any(w in name_lower for w in folder_filter_words):
-                                item["filtered_by_folder"] = "不包含筛选词"
-                        else:
-                            if not all(w in name_lower for w in folder_filter_words):
-                                item["filtered_by_folder"] = "不包含筛选词"
-                if folder_exclude_str and not item.get("filtered_by_folder"):
-                    folder_exclude_words = [w.strip().lower() for w in folder_exclude_str.split("|") if w.strip()]
-                    folder_exclude_is_all = str(payload.folder_exclude_mode or "any").strip().lower() == "all"
-                    if folder_exclude_words:
-                        if folder_exclude_is_all:
-                            if all(w in name_lower for w in folder_exclude_words):
-                                item["filtered_by_folder"] = "匹配过滤词"
-                        else:
-                            if any(w in name_lower for w in folder_exclude_words):
-                                item["filtered_by_folder"] = "匹配过滤词"
-                if dir_min_date_str and not item.get("filtered_by_folder"):
-                    dir_ts = updated_at
-                    if dir_ts is not None:
-                        try:
-                            from datetime import datetime as _dt
-                            if isinstance(dir_ts, (int, float)) and dir_ts > 0:
-                                dir_date = _dt.fromtimestamp(dir_ts / 1000 if dir_ts > 1e12 else dir_ts).strftime("%Y-%m-%d")
-                            else:
-                                dir_date = str(dir_ts)[:10]
-                            if dir_date < dir_min_date_str:
-                                item["filtered_by_folder"] = "早于文件夹时间过滤"
-                        except Exception:
-                            pass
-            preview_list.append(item)
-            continue
-
-        search_re = compiled_search
-        matched = (not search_re) or bool(search_re.search(file_name)) or (payload.aggregate and bool(standard_episode(file_name)))
-        if matched:
-            item["_matched"] = True
-        else:
-            if search_re:
-                item["filtered_by_search"] = True
         preview_list.append(item)
-
-    # 最小文件大小过滤标记
-    min_size_str = str(payload.min_size or "").strip()
-    if min_size_str:
-        from app.services.drama_sizes import min_size_bytes
-        min_bytes = min_size_bytes(min_size_str)
-        if min_bytes > 0:
-            for f in preview_list:
-                if f.get("dir"):
-                    continue
-                file_size = _pick_size(f)
-                if file_size is not None and file_size < min_bytes:
-                    f["file_name_re"] = None
-                    f["file_name_saved"] = None
-                    f["filtered_by_size"] = True
-
-    # 关键词过滤标记
-    filter_words_str = str(payload.filter_words or "").strip()
-    if filter_words_str:
-        filter_words = [w.strip().lower() for w in filter_words_str.split("|") if w.strip()]
-        if filter_words:
-            for f in preview_list:
-                if f.get("dir") or f.get("filtered_by_size"):
-                    continue
-                fname = str(f.get("file_name") or "").lower()
-                if any(w in fname for w in filter_words):
-                    f["file_name_re"] = None
-                    f["file_name_saved"] = None
-                    f["filtered_by_keyword"] = True
-
-    # 文件筛选标记
-    file_filter_str = str(payload.file_filter or "").strip()
-    if file_filter_str:
-        file_filter_words = [w.strip().lower() for w in file_filter_str.split("|") if w.strip()]
-        if file_filter_words:
-            file_filter_is_any = str(payload.file_filter_mode or "all").strip().lower() == "any"
-            for f in preview_list:
-                if f.get("dir") or f.get("filtered_by_size") or f.get("filtered_by_keyword"):
-                    continue
-                fname = str(f.get("file_name") or "").lower()
-                if file_filter_is_any:
-                    matched = any(w in fname for w in file_filter_words)
-                else:
-                    matched = all(w in fname for w in file_filter_words)
-                if not matched:
-                    f["file_name_re"] = None
-                    f["file_name_saved"] = None
-                    f["filtered_by_file_filter"] = True
-
-    # 文件时间过滤标记
-    file_min_date_str = str(payload.file_min_date or "").strip()
-    if file_min_date_str:
-        import logging as _ft_log
-        _ft_dbg = _ft_log.getLogger(__name__)
-        from datetime import datetime as _dt
-        _ft_dbg.info("[file_time_filter] file_min_date=%r", file_min_date_str)
-        for f in preview_list:
-            if f.get("dir") or f.get("filtered_by_size") or f.get("filtered_by_keyword") or f.get("filtered_by_file_filter"):
-                continue
-            file_ts = f.get("updated_at")
-            _ft_dbg.info("[file_time_filter] file=%r updated_at=%r type=%s", f.get("file_name"), file_ts, type(file_ts).__name__)
-            if file_ts is not None:
-                try:
-                    if isinstance(file_ts, (int, float)) and file_ts > 0:
-                        file_date = _dt.fromtimestamp(file_ts / 1000 if file_ts > 1e12 else file_ts).strftime("%Y-%m-%d")
-                    else:
-                        file_date = str(file_ts)[:10]
-                    _ft_dbg.info("[file_time_filter] file_date=%r < min_date=%r -> %s", file_date, file_min_date_str, file_date < file_min_date_str)
-                    if file_date < file_min_date_str:
-                        f["file_name_re"] = None
-                        f["file_name_saved"] = None
-                        f["filtered_by_file_date"] = True
-                except Exception as e:
-                    _ft_dbg.info("[file_time_filter] error: %s", e)
-
-    # 过滤之后才做重命名对照：被过滤掉的文件不参与
-    rename_names: list[str] = []
-    for f in preview_list:
-        if f.get("dir") or not f.get("_matched"):
-            continue
-        if f.get("filtered_by_size") or f.get("filtered_by_keyword") or f.get("filtered_by_file_filter") or f.get("filtered_by_file_date"):
-            continue
-        name = str(f.get("file_name") or "")
-        if name:
-            rename_names.append(name)
-
-    if rename_names:
-        mr = build_rename_engine(db, task_data=preview_task_data, names=rename_names)
-        pattern, replace = mr.magic_regex_conv(pattern, replace)
-    plan = getattr(mr, 'plan', None)
-    saved_episodes = {}
-    if rename_names:
-        for saved_name in dir_filename_list:
-            season, episode = _extract_episode_from_file(saved_name, mr=mr)
-            if season is not None and episode is not None:
-                saved_episodes[(season, episode)] = saved_name
-    for f in preview_list:
-        if f.get("dir") or not f.get("_matched"):
-            continue
-        if f.get("filtered_by_size") or f.get("filtered_by_keyword") or f.get("filtered_by_file_filter") or f.get("filtered_by_file_date"):
-            continue
-        name = str(f.get("file_name") or "")
-        numbered = payload.aggregate and standard_episode(name)
-        if plan and plan.fatal_reason and not numbered:
-            f['skip_reason'] = plan.fatal_reason
-            continue
-        file_name_re = transfer_name(mr, pattern, replace, name)
-        if not file_name_re:
-            reason = getattr(mr, "blocked_reason", lambda _n: None)(name)
-            f['skip_reason'] = reason or ('无法对照 TMDB 集号' if plan else '重命名结果为空')
-            continue
-        saved = name if name in dir_filename_list else None
-        if not saved and dir_filename_list:
-            saved = mr.is_exists(file_name_re, dir_filename_list, ignore_ext)
-            if saved and ignore_ext:
-                saved = next((n for n in dir_filename_list if os.path.splitext(n)[0] == saved), saved)
-        if saved:
-            f['file_name_saved'] = saved
-            f['skip_reason'] = '目标目录已存在同名文件'
-            continue
-        if saved_episodes:
-            saved = saved_episodes.get(_extract_episode_from_file(name, mr=mr))
-            if not saved and payload.aggregate:
-                saved = saved_episodes.get(standard_episode(file_name_re))
-        if saved:
-            f['file_name_saved'] = saved
-            f['skip_reason'] = '目标目录已存在同集文件'
-            continue
-        f['file_name_re'] = file_name_re
-        if file_name_re == name:
-            if plan and not numbered:
-                f['rename_note'] = '附加内容，保持原名'
-            elif compiled_search and not compiled_search.search(name):
-                f['rename_note'] = '原名已有季集号，未匹配改名规则，保留原名'
+        if is_dir:
+            child = filters.child(folder, file_name, updated_at)
+            if child.wrong_year:
+                item['filtered_by_year'] = True
+            elif child.blocked:
+                item['filtered_by_folder'] = child.blocked
+            elif branches and fid not in branches:
+                item['skip_reason'] = '当前范围已锁定其他优先目录，可单独指定此目录'
+            elif branches and not child.priority:
+                item['rename_note'] = '仅使用其中的优先子目录'
             else:
-                f['rename_note'] = '无需改名' if replace else '未设置替换表达式，保留原名'
+                item['priority_match'] = child.priority
+                if child.local_skip:
+                    item['rename_note'] = f'{child.local_skip}，继续检查子目录'
+        elif folder.wrong_year:
+            item['filtered_by_year'] = True
+        elif branches:
+            item['filtered_by_folder'] = '当前范围已锁定优先目录'
+        elif folder.blocked or folder.local_skip:
+            item['filtered_by_folder'] = folder.blocked or folder.local_skip
+        elif flag := filters.file_flag(item):
+            item[flag] = True
+        else:
+            eligible.append(item)
 
-    # 过滤完成后再判断重命名冲突，避免已被关键词/文件规则排除的文件参与冲突。
-    best: dict[str, tuple[tuple[float, float], int]] = {}
-    for idx, f in enumerate(preview_list):
-        if f.get("file_name_saved") or f.get("dir"):
-            continue
-        target = f.get("file_name_re")
-        if not target:
-            continue
-        key = os.path.splitext(target)[0] if ignore_ext else target
-        if payload.aggregate and (key_ep := standard_episode(target)):
-            key = str(key_ep)
-        sz = _pick_size(f)
-        ts = _to_ts(f.get("updated_at"))
-        score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
-        prev = best.get(key)
-        if prev is None or score > prev[0] or (score == prev[0] and idx > prev[1]):
-            best[key] = (score, idx)
-    if best:
-        keep_idx = set(v[1] for v in best.values())
-        for idx, f in enumerate(preview_list):
-            if idx in keep_idx or f.get("file_name_saved") or f.get("dir"):
-                continue
-            if f.get("file_name_re"):
-                f['skip_reason'] = '重命名冲突（保留最大）'
-                f["file_name_re"] = None
-                f['rename_note'] = None
+    # Limit the response, not the inputs used for numbering and conflict resolution.
+    if eligible:
+        try:
+            mr = build_rename_engine(db, task_data=preview_task_data, names=(f['file_name'] for f in eligible))
+            render_files(eligible, mr, known=dir_filename_list, ignore_ext=ignore_ext, filters=filters)
+            if len(filters.levels) > 1:
+                for item in eligible:
+                    if item.get('file_name_re'):
+                        label = filters.tier_label(filters.tier(item)) + ' 档'
+                        item['rename_note'] = ' · '.join(filter(None, (label, item.get('rename_note'))))
+        except re.error as e:
+            raise bad_request('TASK_REGEX_INVALID', f'pattern 正则不合法: {e}')
 
     items: list[SharePreviewItemOut] = []
-    for it in preview_list:
+    for it in preview_list[:payload.max_items]:
         items.append(
             SharePreviewItemOut(
                 fid=str(it["fid"]),
@@ -1501,6 +1343,7 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
                 filtered_by_keyword=bool(it.get("filtered_by_keyword")) if it.get("filtered_by_keyword") else None,
                 filtered_by_file_filter=bool(it.get("filtered_by_file_filter")) if it.get("filtered_by_file_filter") else None,
                 filtered_by_file_date=bool(it.get("filtered_by_file_date")) if it.get("filtered_by_file_date") else None,
+                filtered_by_filename_date=True if it.get('filtered_by_filename_date') else None,
                 filtered_by_year=True if it.get("filtered_by_year") else None,
                 filtered_by_folder=it.get("filtered_by_folder") or None,
                 filtered_by_search=bool(it.get("filtered_by_search")) if it.get("filtered_by_search") else None,
@@ -1515,7 +1358,8 @@ def post_share_preview(payload: SharePreviewIn, db: Session = Depends(get_db)):
         pwd_id=str(pwd_id),
         pdir_fid=str(pdir_fid or ""),
         share_author_name=share_author_name or None,
-        year_filter_reason=year_filter_reason,
+        year_filter_reason=folder.blocked if folder.wrong_year else None,
+        folder_filter_reason=folder.blocked if not folder.wrong_year and folder.blocked else None,
         items=items,
     )
 

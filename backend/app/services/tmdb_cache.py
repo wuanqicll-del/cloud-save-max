@@ -654,18 +654,22 @@ def refresh_expired_cache(
     return {"configured": 1, "targets": len(rows), "refreshed": refreshed}
 
 
-def purge_cold_cache(db: Session, *, retention_days: int = 60) -> int:
-    cutoff = _now() - timedelta(days=max(1, int(retention_days)))
+def purge_unlinked_cache(db: Session, *criteria) -> int:
     referenced = exists(
         select(1).where(and_(Task.tmdb_id == TMDBMediaCache.tmdb_id, Task.tmdb_media_type == TMDBMediaCache.media_type))
     )
-    stmt = delete(TMDBMediaCache).where(
-        TMDBMediaCache.last_accessed_at.is_not(None),
-        TMDBMediaCache.last_accessed_at < cutoff,
-        ~referenced,
-    )
+    stmt = delete(TMDBMediaCache).where(~referenced, *criteria)
     res = db.execute(stmt)
     return int(getattr(res, "rowcount", 0) or 0)
+
+
+def purge_cold_cache(db: Session, *, retention_days: int = 60) -> int:
+    cutoff = _now() - timedelta(days=max(1, int(retention_days)))
+    return purge_unlinked_cache(
+        db,
+        TMDBMediaCache.last_accessed_at.is_not(None),
+        TMDBMediaCache.last_accessed_at < cutoff,
+    )
 
 
 def list_cache(

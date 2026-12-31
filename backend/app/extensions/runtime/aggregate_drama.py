@@ -1,4 +1,4 @@
-"""Coordinate two ordinary drama runs without changing the saved task's drive or progress."""
+"""Run the selected resource account against the primary 115 library."""
 from __future__ import annotations
 
 import json
@@ -10,99 +10,106 @@ from treelib import Tree
 
 from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
-from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.plugins.auto_unarchive import Auto_unarchive
 from app.models.plugin_definition import PluginDefinition
 from app.models.task_execution import TaskExecution
 from app.services import aggregate_sync
-from app.services.drama_share_autoupdate import _load_tmdb_context
-from app.services.drama_update_progress import resolve_tmdb_latest_aired_episode
-from app.services.task_savepath_snapshot import _resolve_dir_fid, fetch_savepath_files, resolve_saved_latest_progress
+from app.services.drama_share_autoupdate import auto_update_enabled
+from app.services.task_savepath_snapshot import _resolve_dir_fid, fetch_savepath_files
 
 
 class _Batch:
-    def __init__(self, db, task, state, log):
+    def __init__(self, db, task, state, log, manager, progress):
         self.db, self.task, self.state, self.log = db, task, state, log
+        self.manager = manager
+        self.progress = progress
+        self.goal = state.get('transfer_goal')
         self.extra = json.loads(task.extra_json)
         self.extra.pop('_aggregate_pending', None)
-        self.drive = '115'
+        # Existing plans store the resource account and path under the original keys.
+        self.resource_account = self.extra['quark_account_name']
+        self.drive = None
         self.snapshot = None
         self.primary_files = []
-        self.season = self.latest = None
+        self.season = progress.season
         self.tree = Tree()
         self.tree.create_node(task.taskname, 'root')
+        self.tree._transfer_count = 0
         self.selected = None
         self.primary_adapter = None
 
-    def leg(self, drive):
-        self.drive = drive
-        self.log.section('115 追剧' if drive == '115' else '夸克补集')
+    def resource_task(self):
+        adapter = self.manager.get_adapter_for_task({'account_name': self.resource_account, 'shareurl': ''})
+        if not adapter or adapter.account_name != self.resource_account or adapter.DRIVE_TYPE == '115':
+            raise RuntimeError('聚合追剧资源账号不可用')
+        self.drive = adapter.DRIVE_TYPE
+        self.log.section(f'资源追剧：{self.resource_account}（{self.drive}）')
         leg = SimpleNamespace(**{c.name: getattr(self.task, c.name) for c in self.task.__table__.columns})
-        leg._aggregate_drive = drive
+        leg._aggregate_drive = self.drive
         leg._aggregate_batch = self
-        if steps := self.state.get('size_steps'):
-            addition = json.loads(leg.addition_json or '{}')
-            addition['min_size'] = steps[0]
-            leg.addition_json = json.dumps(addition, ensure_ascii=False)
         leg.extra_json = json.dumps(self.extra, ensure_ascii=False)
-        if not leg.shareurl or AdapterRegistry.detect_drive_type(leg.shareurl) != drive:
+        if not leg.shareurl or AdapterRegistry.detect_drive_type(leg.shareurl) != self.drive:
             leg.shareurl = ''
-        if drive == 'quark':
-            leg.account_name = self.extra['quark_account_name']
-            leg.savepath = self.extra['quark_savepath']
+        leg.account_name = self.resource_account
+        leg.savepath = self.extra['quark_savepath']
         return leg
 
     def _progress(self, season, episode):
         if self.season and season and season != self.season:
             season, episode = self.season, 0
         self.snapshot = SimpleNamespace(saved_latest_season=season, saved_latest_episode=episode)
-        self.current._aggregate_snapshot = self.snapshot
+
+    def _primary_adapter(self):
+        data = {'account_name': self.task.account_name, 'shareurl': ''}
+        self.manager.init_for_tasks([data])
+        self.primary_adapter = self.manager.get_adapter_for_task(data)
+        if not self.primary_adapter:
+            raise RuntimeError('无法使用指定的 115 账号')
+        return self.primary_adapter
 
     def _primary(self):
-        row = aggregate_sync.primary_snapshot(self.db, self.task, self.primary_adapter)
+        row = aggregate_sync.primary_snapshot(self.db, self.task, self._primary_adapter())
         self.primary_files = json.loads(row.files_json)
         self._progress(row.saved_latest_season, row.saved_latest_episode)
-        if self.caught_up:
+        if self.progress.reached(self.snapshot.saved_latest_season, self.snapshot.saved_latest_episode):
             from app.extensions.runtime.task_executor import update_file_min_date
-            update_file_min_date(self.db, self.task, row, self.log.line)
+            update_file_min_date(self.db, self.task, row, self.log.line, self.progress)
 
     def prepare(self, leg, adapter, data):
         if adapter.DRIVE_TYPE != self.drive or adapter.account_name != leg.account_name:
             raise RuntimeError('聚合追剧指定账号不可用')
-        if self.drive == '115':
-            self.primary_adapter = adapter
-        self.current = leg
-        leg._aggregate_snapshot = self.snapshot
         data['_aggregate_batch'] = self
 
     def refresh_initial(self):
         if self.snapshot is None:
-            context = _load_tmdb_context(self.db, self.task)
-            if context:
-                self.season, self.latest, _ = resolve_tmdb_latest_aired_episode(context.detail)
             self._primary()
-
-    @property
-    def caught_up(self):
-        return self.latest and self.snapshot and (self.snapshot.saved_latest_episode or 0) >= self.latest
 
     def accepts_season(self, season):
         return not self.season or season == self.season
 
+    def set_goal(self, batches):
+        if self.goal:
+            if (not batches or batches[0].files[0]['_episode'] != (self.goal['season'], self.goal['next'])
+                    or batches[-1].files[-1]['_episode'][1] != self.goal['last']):
+                raise RuntimeError('本次未能补齐上次计划的剩余集数，保留断点，暂不下载')
+        elif batches:
+            season, first = batches[0].files[0]['_episode']
+            self.goal = dict(season=season, next=first, last=batches[-1].files[-1]['_episode'][1])
+
     def record_plan(self, plan):
         # A restart between the cloud write and its acknowledgement must not lose this batch.
+        self.state['transfer_goal'] = self.goal
         self.state['intent'] = {'drive': self.drive, 'names': [item.target_name for item in plan]}
-        if self.drive == 'quark':
-            archives = [item.target_name for item in plan if Auto_unarchive.is_archive(item.origin_name)
-                        or Auto_unarchive.is_archive(item.target_name)]
-            if archives:
-                self.state['intent']['archives'] = archives
+        archives = [item.target_name for item in plan if Auto_unarchive.is_archive(item.origin_name)
+                    or Auto_unarchive.is_archive(item.target_name)]
+        if archives:
+            self.state['intent']['archives'] = archives
         aggregate_sync.checkpoint(self.db, self.task, self.state)
 
-    def _quark_files(self, leg, adapter, intent):
+    def _resource_files(self, leg, adapter, intent):
         names = intent['names']
         archives = intent.get('archives') or [n for n in names if Auto_unarchive.is_archive(n)]
-        if archives:
+        if archives and self.drive in ('quark', 'uc'):
             definition = self.db.scalar(select(PluginDefinition).where(PluginDefinition.plugin_key == 'auto_unarchive',
                                                                         PluginDefinition.installed.is_(True)))
             config = definition.config if definition else None
@@ -112,104 +119,69 @@ class _Batch:
                 data = TaskExecutor._task_to_dict(leg)
                 if plugin.is_active and plugin.enabled_for(data):
                     self.log.set_stage('auto_unarchive')
-                    self.log.section('夸克自动解压')
+                    self.log.section('资源盘自动解压')
                     target = _resolve_dir_fid(adapter, leg.savepath)
                     if not target:
-                        raise RuntimeError('未确认夸克解压保存目录')
+                        raise RuntimeError('未确认资源盘解压保存目录')
                     result = plugin.extract_batch(data, adapter, target, intent, archives,
                         lambda: aggregate_sync.checkpoint(self.db, self.task, self.state))
                     self.log.line(f'已核对 {len(archives)} 个压缩包，本次得到 {len(result)} 个待传输文件')
                     return result
             if intent.get('unarchive'):
                 raise RuntimeError('自动解压尚未完成，请先恢复插件配置')
-        return {f['file_name']: f.get('size') for f in fetch_savepath_files(adapter, leg.savepath)
-                if f['file_name'] in names}
+        listing = {f['file_name']: f.get('size') for f in fetch_savepath_files(adapter, leg.savepath)}
+        if self.goal and not aggregate_sync._has_batch(self.state['files'], listing):
+            raise RuntimeError('资源盘前序文件缺失或大小变化，暂不下载')
+        return {name: listing[name] for name in names if name in listing}
 
-    def collected(self, leg, adapter, tree):
-        intent = self.state.get('intent')
-        if not intent:
-            return
-        names = intent['names']
-        if self.drive == '115':
-            self._primary()
-            found = {f['file_name']: f.get('size') for f in self.primary_files if f['file_name'] in names}
-        else:
-            found = self._quark_files(leg, adapter, intent)
-        if not intent.get('unarchive') and len(found) != len(names):
+    def _confirm(self, found):
+        intent = self.state.pop('intent')
+        self.state['files'].update(found)
+        if self.goal:
+            self.goal['next'] += len(intent['names'])
+            if self.goal['next'] > self.goal['last']:
+                self.state.pop('transfer_goal', None)
+                self.goal = None
+
+    def collected(self, leg, adapter):
+        intent = self.state['intent']
+        found = self._resource_files(leg, adapter, intent)
+        if not found or (not intent.get('unarchive') and len(found) != len(intent['names'])):
             raise RuntimeError('保存目录尚未确认全部转存文件，本次不触发后续同步')
-        if self.drive == '115':
-            self.state['primary'].extend(found)
-        else:
-            self.state['files'].update(found)
-            staged = [dict(file_name=name, size=size) for name, size in self.state['files'].items()]
-            season, episode, _ = resolve_saved_latest_progress(self.db, task_uid=self.task.task_uid, files=staged)
-            self._progress(season, episode)
-        self.state.pop('intent')
+        self._confirm(found)
         aggregate_sync.checkpoint(self.db, self.task, self.state)
-        self.selected = self.selected or leg.shareurl
-        for node in tree.children('root'):
-            if node.data:
-                self.tree.create_node(node.tag, parent='root', data=node.data)
+        self.selected = leg.shareurl
 
-    def reconcile(self, manager):
+    def reconcile(self):
         intent = self.state.get('intent')
         if not intent:
             return
-        leg = self.leg(intent['drive'])
-        payload = {'account_name': leg.account_name, 'shareurl': leg.shareurl}
-        manager.init_for_tasks([payload])
-        adapter = manager.get_adapter_for_task(payload)
-        if not adapter or adapter.DRIVE_TYPE != self.drive or adapter.account_name != leg.account_name:
-            raise RuntimeError('恢复时无法确认原网盘账号')
-        if self.drive == '115':
-            self.primary_adapter = adapter
-            files = json.loads(aggregate_sync.primary_snapshot(self.db, self.task, adapter).files_json)
+        if intent['drive'] == '115':
+            # Only an interrupted legacy batch can contain a primary transfer.
+            files = json.loads(aggregate_sync.primary_snapshot(self.db, self.task, self._primary_adapter()).files_json)
             self.state['primary'].extend(f['file_name'] for f in files if f['file_name'] in intent['names'])
         else:
-            self.state['files'].update(self._quark_files(leg, adapter, intent))
+            leg = self.resource_task()
+            payload = {'account_name': leg.account_name, 'shareurl': leg.shareurl}
+            self.manager.init_for_tasks([payload])
+            adapter = self.manager.get_adapter_for_task(payload)
+            if not adapter or adapter.DRIVE_TYPE != intent['drive'] or adapter.account_name != leg.account_name:
+                raise RuntimeError('恢复时无法确认原网盘账号')
+            found = self._resource_files(leg, adapter, intent)
+            if self.goal:
+                if found and (intent.get('unarchive') or len(found) == len(intent['names'])):
+                    self._confirm(found)
+                else:
+                    # A partial receipt is not a contiguous prefix. Replan from the last confirmed batch.
+                    self.state.pop('intent')
+                return
+            self.state['files'].update(found)
         self.state.pop('intent')
 
 
-def continue_after_library(db, task, state):
-    from app.extensions.runtime.task_executor import TaskExecutor
-    from app.services.notifications.sender import send_runtime
-    from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
-
-    scheduled = state['scheduled']
-    log = ExecutionLog()
-    log.line('上轮已入库，尚未确认追平，降低最小文件大小后重新执行')
-    for execution in iter_aggregate(TaskExecutor(db), task, log, None, scheduled, scheduled, state=state):
-        db.commit()
-        try:
-            section, notify = build_task_section(task, execution)
-            if notify:
-                send_runtime(db, DRAMA_NOTIFY_TITLE, section)
-                db.commit()
-        except Exception:
-            db.rollback()
-        if scheduled and execution.status == 'success' and execution._has_new_files:
-            from app.extensions.runtime.task_scheduler import run_drama_plugins
-            run_drama_plugins([execution])
-
-
-def iter_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree, *, state=None):
-    if state is None:
-        state = aggregate_sync.claim(executor.db, task, scheduled=defer_plugins)
-    while True:
-        if state and (steps := state.get('size_steps')):
-            log.line(f'本轮最小文件大小：{steps[0]}')
-        execution, state = _run_round(executor, task, log, manager, defer_plugins, keep_runtime_tree, state)
-        execution._tmdb_skips = log.tmdb_skips
-        yield execution
-        if not state:
-            return
-        log = ExecutionLog(emit_line=log.emit_line, emit_stage=log.emit_stage, emit_progress=log.emit_progress)
-        log.line('尚未确认追平，降低最小文件大小后重新执行')
-
-
-def _run_round(executor, task, log, manager, defer_plugins, keep_runtime_tree, state):
+def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree, progress):
     db = executor.db
-    next_state = None
+    state = aggregate_sync.claim(db, task)
     status, message = 'success', '聚合追剧完成'
     queue = False
     batch = None
@@ -220,38 +192,29 @@ def _run_round(executor, task, log, manager, defer_plugins, keep_runtime_tree, s
         try:
             if state['stage'] == 'transfer':
                 manager = manager or DatabaseAccountManager(db)
-                batch = _Batch(db, task, state, log)
-                batch.reconcile(manager)
-                if not state['files'] and not state['primary']:
-                    for drive in ('115', 'quark'):
-                        leg = batch.leg(drive)
-                        result = executor.run_task(leg, log=log, persist_execution=False, account_manager=manager,
-                                                   defer_plugins=defer_plugins, keep_runtime_tree=keep_runtime_tree)
-                        if result.status != 'success':
-                            if drive == '115' and batch.snapshot and result.stage in ('share_parse', 'get_stoken', 'fetch_share_items'):
-                                log.line('115 分享不可用，尝试夸克补集')
-                                continue
-                            status, message = result.status, result.message
-                            break
-                        if batch.caught_up:
-                            break
-                if batch.selected and batch.extra.get('auto_update_shareurl', batch.extra.get('auto_update_115_shareurl', True)):
+                batch = _Batch(db, task, state, log, manager, progress)
+                batch.reconcile()
+                if batch.goal or (not state['files'] and not state['primary']):
+                    result = executor.run_task(batch.resource_task(), log=log, persist_execution=False, account_manager=manager,
+                                               defer_plugins=defer_plugins, keep_runtime_tree=keep_runtime_tree, progress=progress)
+                    if result.status != 'success':
+                        status, message = result.status, result.message
+                if batch.selected and auto_update_enabled(batch.extra):
                     task.shareurl = batch.selected
-                if state.get('intent'):
-                    raise RuntimeError(message)
+                if state.get('intent') or state.get('transfer_goal'):
+                    raise RuntimeError(message if status != 'success' else '转存计划未完成，暂不下载')
                 if state['files']:
+                    log.line(f"资源盘已确认全部 {len(state['files'])} 个文件，统一提交同步")
                     state['stage'] = 'download'
                 elif state['primary']:
                     state['stage'] = 'library'
             queue = state['stage'] != 'transfer'
             if queue:
-                if status != 'success':
-                    state.pop('size_steps', None)
                 state['queued'] = True
                 log.line('已安排后台同步：' + {'download': '下载 → 上传 → 入库', 'upload': '上传 → 入库', 'library': '入库'}[state['stage']])
                 aggregate_sync.checkpoint(db, task, state)
             elif status == 'success':
-                next_state = aggregate_sync.finish_round(db, task, state)
+                aggregate_sync.finish_batch(db, task)
             else:
                 aggregate_sync.checkpoint(db, task, None)
         except Exception as exc:
@@ -265,17 +228,16 @@ def _run_round(executor, task, log, manager, defer_plugins, keep_runtime_tree, s
                               started_at=log.started_at, finished_at=datetime.now(), run_log=log.render(),
                               tree_summary=str(batch.tree) if batch else None, adapter_snapshot='{}', plugins_snapshot='[]')
     execution._aggregate = True
-    execution._has_new_files = bool(batch and batch.tree.size() > 1)
+    execution._tmdb_skips = log.tmdb_skips
+    execution._suspect_folders = log.suspect_folders
+    execution._has_new_files = bool(batch and batch.tree._transfer_count)
     if keep_runtime_tree and batch:
         execution._runtime_tree = batch.tree
         execution._runtime_adapter = batch.primary_adapter
         execution._runtime_task_data = executor._task_to_dict(task)
-        if steps := state.get('size_steps'):
-            execution._runtime_task_data['addition']['min_size'] = steps[0]
     db.add(execution)
-    db.flush()
+    db.commit()
     if queue:
-        db.commit()
         # A failed transfer may still have files to sync; the parent already owns that alert.
-        aggregate_sync.submit(task.id, state['attempt_id'], notify_failure=status != 'failed')
-    return execution, next_state
+        aggregate_sync.submit(task.id, state['attempt_id'], notify_failure=status != 'failed', progress=progress)
+    return execution

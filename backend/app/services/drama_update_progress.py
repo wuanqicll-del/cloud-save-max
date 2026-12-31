@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -28,16 +29,17 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
     if not isinstance(details, dict):
         return None, None, "TMDB 缓存缺失"
 
-    today = datetime.now(_SH_TZ).date()
+    now = datetime.now(_SH_TZ)
+    today = now.date()
     latest = (0, 0)
 
-    def consider(item, parent=None, *, confirmed=False):
+    def consider(item, parent):
         nonlocal latest
         if not isinstance(item, dict):
             return
-        # A date-only schedule cannot confirm today's release. TMDB's last episode can.
+        # TMDB schedules have dates only; use 17:00 Shanghai time as the release cutoff.
         aired = _parse_air_date(item.get('air_date'))
-        if (aired and aired > today) or (not confirmed and (not aired or aired == today)):
+        if not aired or aired > today or (aired == today and now.hour < 17):
             return
         try:
             season = int(item.get('season_number', parent))
@@ -47,8 +49,6 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
         if season > 0 and episode > 0:
             latest = max(latest, (season, episode))
 
-    consider(details.get('last_episode_to_air'), confirmed=True)
-    consider(details.get('next_episode_to_air'))
     seasons = details.get('seasons_full')
     for season in seasons if isinstance(seasons, list) else ():
         if not isinstance(season, dict) or not isinstance(season.get('episodes'), list):
@@ -56,8 +56,41 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
         for episode in season['episodes']:
             consider(episode, season.get('season_number'))
     if not latest[0]:
-        return None, None, 'TMDB 暂无已确认播出的集数'
+        return None, None, 'TMDB 暂无符合播出时间的集数'
     return latest[0], latest[1], None
+
+
+@dataclass(frozen=True, slots=True)
+class AiredProgress:
+    """Hold one local schedule decision through the run, including background upload verification."""
+    tmdb_id: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    names: tuple[str, ...] = ()
+
+    def reached(self, season, episode) -> bool:
+        return bool(self.season and self.episode and season and episode
+                    and (season, episode) >= (self.season, self.episode))
+
+
+def load_aired_progress(db, task, *, cached=None) -> AiredProgress:
+    tid = getattr(task, 'tmdb_id', None)
+    if not tid or tid <= 0 or task.tmdb_media_type != 'tv':
+        return AiredProgress()
+    if cached is None:
+        from app.api.routes.tasks import _load_tmdb_payload_map
+
+        try:
+            cached = _load_tmdb_payload_map(db, [task])
+        except Exception:
+            logger.warning('无法读取本地排期，跳过已播进度判断 tmdb_id=%s', tid, exc_info=True)
+            return AiredProgress(tid)
+    detail = cached.get(('tv', tid))
+    if not detail:
+        return AiredProgress(tid)
+    season, episode, _ = resolve_tmdb_latest_aired_episode(detail)
+    names = (str(detail.get(key) or '').strip() for key in ('name', 'original_name'))
+    return AiredProgress(tid, season, episode, tuple(dict.fromkeys(n for n in names if n)))
 
 
 def resolve_saved_latest_episode_from_snapshot(

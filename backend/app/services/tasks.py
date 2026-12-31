@@ -4,19 +4,27 @@ import json
 import logging
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.errors import bad_request, not_found
+from app.core.errors import bad_request, forbidden, not_found
 from app.extensions.runtime.adapter_registry import AdapterRegistry
-from app.extensions.runtime.task_executor import TaskExecutor
+from app.extensions.runtime.task_executor import TaskExecutor, reserve_drama_deletion
+from app.models.sync_execution import SyncExecution
+from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
 from app.models.sync_task_drama_link import SyncTaskDramaLink
+from app.models.sync_task_lock import SyncTaskLock
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
-from app.services.aggregate_plan import apply_plan, reject_managed_links
+from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+from app.models.tmdb_media_cache import TMDBMediaCache
+from app.services.aggregate_plan import aggregate_roles, apply_plan, reject_managed_links
 from app.services.drama_sizes import size_steps
+from app.services.drama_share_autoupdate import auto_update_enabled
 from app.services.sync_source_cleanup import discard_drama_cleanup
+from app.services.sync_tasks import delete_sync_task
+from app.services.tmdb_cache import purge_unlinked_cache
 
 logger = logging.getLogger(__name__)
 
@@ -144,21 +152,37 @@ def get_task(db: Session, task_id: int) -> Task:
     return task
 
 
+def _validate_drama_link(db, account_name, shareurl, extra):
+    if shareurl:
+        if not extra.get('aggregate') and not AdapterRegistry.detect_drive_type(shareurl):
+            raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
+        return
+    if not auto_update_enabled(extra):
+        raise bad_request('TASK_SHAREURL_REQUIRED', '请填写分享链接或开启自动换链。')
+    if not extra.get('aggregate'):
+        from app.models.drive_account import DriveAccount
+        if not account_name or not db.scalar(select(DriveAccount.id).where(
+            DriveAccount.name == account_name, DriveAccount.enabled.is_(True), DriveAccount.runtime_status == 'active'
+        )):
+            raise bad_request('TASK_ACCOUNT_REQUIRED', '分享链接留空时，请选择可用的网盘账号。')
+
+
 def _validate_aggregate(db, kind, account_name, shareurl, extra):
     if '_aggregate_pending' in extra:
         raise bad_request('AGGREGATE_STATE', '不能手动指定聚合执行状态')
     if not extra.get('aggregate'):
         return False
     from app.models.drive_account import DriveAccount
-    quark = extra.get('quark_account_name')
-    if kind != 'drama' or not account_name or not quark or not str(extra.get('quark_savepath') or '').strip():
-        raise bad_request('AGGREGATE_CONFIG', '请选择 115 和夸克账号及保存目录')
-    if shareurl and AdapterRegistry.detect_drive_type(shareurl) not in ('115', 'quark'):
-        raise bad_request('AGGREGATE_URL', '聚合追剧仅支持 115 和夸克链接')
+    resource = extra.get('quark_account_name')
+    if kind != 'drama' or not account_name or not resource or not str(extra.get('quark_savepath') or '').strip():
+        raise bad_request('AGGREGATE_CONFIG', '请选择 115 主账号、资源账号及保存目录')
     drives = dict(db.execute(select(DriveAccount.name, DriveAccount.drive_type).where(
-        DriveAccount.name.in_([account_name, quark]), DriveAccount.enabled.is_(True))).all())
-    if drives.get(account_name) != '115' or drives.get(quark) != 'quark':
-        raise bad_request('AGGREGATE_ACCOUNTS', '请选择已启用的 115 主账号和夸克补集账号')
+        DriveAccount.name.in_([account_name, resource]), DriveAccount.enabled.is_(True))).all())
+    source = drives.get(resource)
+    if drives.get(account_name) != '115' or not source or source == '115' or not AdapterRegistry._adapter_class(source):
+        raise bad_request('AGGREGATE_ACCOUNTS', '请选择已启用的 115 主账号和非 115 资源账号')
+    if shareurl and AdapterRegistry.detect_drive_type(shareurl) != source:
+        raise bad_request('AGGREGATE_URL', '分享链接与所选资源网盘不匹配')
     uids = extra.get('aggregate_sync_uids')
     if (not isinstance(uids, list) or len(uids) != 3 or not all(isinstance(x, str) and x for x in uids)
             or len(set(uids)) != 3 or db.scalar(select(func.count(SyncTask.id)).where(
@@ -170,13 +194,15 @@ def _validate_aggregate(db, kind, account_name, shareurl, extra):
 
 
 def create_task(db: Session, *, can_write_sync=False, **payload) -> Task:
-    drive_type = AdapterRegistry.detect_drive_type(payload['shareurl'])
     extra = payload.get('extra') or {}
+    if payload.get('task_type') == 'drama':
+        payload['shareurl'] = str(payload.get('shareurl') or '').strip()
+        _validate_drama_link(db, payload.get('account_name'), payload['shareurl'], extra)
+    elif not AdapterRegistry.detect_drive_type(payload['shareurl']):
+        raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
     apply_plan(db, extra=extra, old={}, name=payload['taskname'], savepath=payload['savepath'],
                previous_path=None, can_write=can_write_sync)
-    aggregate = _validate_aggregate(db, payload.get('task_type'), payload.get('account_name'), payload['shareurl'], payload.get('extra') or {})
-    if drive_type is None and not aggregate:
-        raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
+    _validate_aggregate(db, payload.get('task_type'), payload.get('account_name'), payload['shareurl'], extra)
     tmdb_media_type = payload.get("tmdb_media_type")
     if tmdb_media_type is not None:
         tmdb_media_type = str(tmdb_media_type).strip().lower() or None
@@ -226,6 +252,7 @@ def update_task(db: Session, task_id: int, *, can_write_sync=False, **payload) -
     task = get_task(db, task_id)
     previous_path = task.savepath
     old_extra = json.loads(task.extra_json or '{}')
+    legacy_url = task.shareurl if old_extra.get('aggregate') and AdapterRegistry.detect_drive_type(task.shareurl) == '115' else None
     pending = old_extra.get('_aggregate_pending')
     if pending and pending.get('status') == 'running':
         raise bad_request('AGGREGATE_BUSY', '聚合任务正在运行，结束后再编辑')
@@ -290,9 +317,14 @@ def update_task(db: Session, task_id: int, *, can_write_sync=False, **payload) -
         extra.pop('_aggregate_pending', None)
     apply_plan(db, extra=extra, old=old_extra, name=task.taskname, savepath=task.savepath,
                previous_path=previous_path, can_write=can_write_sync)
+    if extra.get('aggregate') and legacy_url and task.shareurl == legacy_url:
+        task.shareurl = ''
+    if task.task_type == 'drama':
+        task.shareurl = (task.shareurl or '').strip()
+        _validate_drama_link(db, task.account_name, task.shareurl, extra)
+    elif old_extra.get('aggregate') and not AdapterRegistry.detect_drive_type(task.shareurl):
+        raise bad_request('TASK_SHAREURL_INVALID', '无法识别的网盘分享链接')
     aggregate = _validate_aggregate(db, task.task_type, task.account_name, task.shareurl, extra)
-    if old_extra.get('aggregate') and not aggregate and not AdapterRegistry.detect_drive_type(task.shareurl):
-        raise bad_request('TASK_SHAREURL_INVALID', '普通追剧需要有效的分享链接')
     if pending:
         if not aggregate or any(extra.get(k) != old_extra.get(k) for k in ('quark_account_name', 'quark_savepath', 'aggregate_sync_uids')):
             raise bad_request('AGGREGATE_PENDING', '请先完成待重试的聚合同步')
@@ -323,14 +355,69 @@ def set_task_enabled(db: Session, task_id: int, enabled: bool) -> Task:
     return task
 
 
-def delete_task(db: Session, task_id: int) -> None:
+def _exclusive_sync_ids(db: Session, task: Task) -> list[int]:
+    roles = aggregate_roles(db)
+    candidates = set(db.scalars(select(SyncTaskDramaLink.sync_task_uid).where(SyncTaskDramaLink.task_uid == task.task_uid)))
+    candidates.update(uid for uid, uses in roles.items() if any(r['task_id'] == task.id for r in uses))
+    shared = {uid for uid, uses in roles.items() if any(r['task_id'] != task.id for r in uses)}
+    other_link = select(1).where(SyncTaskDramaLink.sync_task_uid == SyncTask.uid,
+                                 SyncTaskDramaLink.task_uid != task.task_uid).exists()
+    return list(db.scalars(select(SyncTask.id).where(SyncTask.uid.in_(candidates - shared), ~other_link)))
+
+
+def _prepare_drama_deletion(db: Session, task: Task, pending: dict, can_write_sync: bool) -> list[int]:
+    reserve_drama_deletion(db, task.task_uid)
+    if pending.get('copy_ids'):
+        from app.extensions.runtime.sync_executor import SyncExecutor
+        from app.services.aggregate_sync import _remote_pending
+
+        try:
+            copying = _remote_pending(SyncExecutor(db), pending['copy_ids'], reset=True)
+        except Exception as exc:
+            raise bad_request('AGGREGATE_REMOTE_UNKNOWN', '无法确认 OpenList 复制状态，暂不能删除') from exc
+        if copying:
+            raise bad_request('AGGREGATE_REMOTE_BUSY', 'OpenList 复制尚未结束，暂不能删除')
+
+    # Acquire SQLite's write lock before resolving ownership, and reject stale checkpoints.
+    locked = db.execute(update(Task).where(
+        Task.id == task.id, Task.task_uid == task.task_uid, Task.task_type == 'drama',
+        Task.extra_json == task.extra_json, Task.tmdb_id == task.tmdb_id, Task.tmdb_media_type == task.tmdb_media_type,
+    ).values(updated_at=Task.updated_at).execution_options(synchronize_session=False))
+    if not locked.rowcount or db.scalar(select(TaskExecution.id).where(
+            TaskExecution.task_id == task.id, TaskExecution.status == 'running')):
+        raise bad_request('TASK_BUSY', '追剧正在执行或已变化，请刷新后重试')
+    ids = _exclusive_sync_ids(db, task)
+    if ids and not can_write_sync:
+        raise forbidden('SYNC_WRITE_REQUIRED', '删除此追剧还需同步任务管理权限')
+    if ids and (db.scalar(select(SyncTaskLock.sync_task_id).where(SyncTaskLock.sync_task_id.in_(ids)))
+                or db.scalar(select(SyncExecution.id).where(SyncExecution.sync_task_id.in_(ids), SyncExecution.status == 'running'))):
+        raise bad_request('SYNC_TASK_RUNNING', '关联同步任务正在运行，结束后再删除')
+    return ids
+
+
+def delete_task(db: Session, task_id: int, *, can_write_sync: bool = False) -> None:
     task = get_task(db, task_id)
-    if (json.loads(task.extra_json or '{}').get('_aggregate_pending') or {}).get('status') == 'running':
+    pending = json.loads(task.extra_json or '{}').get('_aggregate_pending') or {}
+    if pending.get('status') == 'running':
         raise bad_request('AGGREGATE_BUSY', '聚合任务正在运行，结束后再删除')
+    drama = task.task_type == 'drama'
+    if drama:
+        sync_ids = _prepare_drama_deletion(db, task, pending, can_write_sync)
+        db.execute(delete(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == task.task_uid))
     discard_drama_cleanup(db, task.task_uid)
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == str(task.task_uid)).delete(synchronize_session=False)
     db.delete(task)
     db.flush()
+    if not drama:
+        return
+    if sync_ids:
+        executions = select(SyncExecution.id).where(SyncExecution.sync_task_id.in_(sync_ids))
+        db.execute(delete(SyncExecutionFile).where(SyncExecutionFile.sync_execution_id.in_(executions)))
+        for sync_id in sync_ids:
+            delete_sync_task(db, sync_id)
+    if task.tmdb_id and task.tmdb_media_type:
+        purge_unlinked_cache(db, TMDBMediaCache.media_type == task.tmdb_media_type,
+                             TMDBMediaCache.tmdb_id == task.tmdb_id)
 
 
 def run_task(db: Session, task_id: int):

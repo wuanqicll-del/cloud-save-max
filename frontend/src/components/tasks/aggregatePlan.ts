@@ -2,7 +2,7 @@ import type { AggregateDefaults } from '@/types/openlist'
 import type { SyncStrategy } from '@/types/syncTasks'
 
 export const aggregatePathLabels = {
-  quark: '夸克来源',
+  quark: '资源盘来源',
   transit: '中转目录',
   drive115: '115 目录',
   library_source: '入库来源',
@@ -51,14 +51,14 @@ function joinPath(prefix: string, suffix: string) {
   return head && tail && tail !== '/' ? normalizePath(`${head}/${tail}`) : ''
 }
 
-export function resolveAggregatePaths(plan: Pick<AggregatePlan, 'defaults' | 'overrides'>, savepath115: string, savepathQuark: string) {
+export function resolveAggregatePaths(plan: Pick<AggregatePlan, 'defaults' | 'overrides'>, savepath115: string, resourcePath: string) {
   const { defaults, overrides } = plan
   const paths = {} as AggregatePaths
   const inherited = {} as AggregatePaths
   for (const key of aggregatePathKeys) {
     inherited[key] = key === 'library_source' && !defaults.library_source.trim()
       ? paths.drive115
-      : joinPath(defaults[key], key === 'quark' ? savepathQuark : savepath115)
+      : joinPath(defaults[key], key === 'quark' ? resourcePath : savepath115)
     const override = overrides[key]
     paths[key] = override === undefined ? inherited[key] : normalizePath(override)
   }

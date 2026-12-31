@@ -34,6 +34,7 @@ from app.services.tmdb_cache import (
     get_tmdb_detail_cached,
     list_cache,
     purge_cold_cache,
+    purge_unlinked_cache,
     refresh_linked_tasks,
     set_ttl_seconds,
     trigger_refresh_async,
@@ -370,6 +371,22 @@ def post_tmdb_cache_refresh_linked_tasks(
     )
     db.commit()
     return TMDBCacheRefreshLinkedTasksOut(configured=bool(result.get("configured")), targets=int(result.get("targets") or 0), refreshed=int(result.get("refreshed") or 0))
+
+
+@router.post("/cache/purge-unlinked", response_model=TMDBCachePurgeOut, dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_tmdb_cache_purge_unlinked(
+    request: Request,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    deleted = purge_unlinked_cache(db)
+    audit.write_audit_log(
+        db, actor_user_id=current.user.id, action="tmdb.cache.purge_unlinked", target_type="tmdb_media_cache",
+        ip=request.client.host if request.client else None, user_agent=request.headers.get("user-agent"),
+        detail=f"deleted={deleted}",
+    )
+    db.commit()
+    return TMDBCachePurgeOut(deleted=deleted)
 
 
 @router.post("/cache/purge", response_model=TMDBCachePurgeOut, dependencies=[Depends(require_permissions(TASK_WRITE))])

@@ -8,9 +8,17 @@ export interface TaskTemplate {
   updated_at?: string
 }
 
-export async function fetchTaskTemplates() {
-  const { data } = await http.get<TaskTemplate[]>('/task-templates')
+export const templateCategories = ['电视剧', '综艺'] as const
+export type TemplateCategory = typeof templateCategories[number]
+export type TemplateDefaults = Record<TemplateCategory, number | null>
+
+export async function fetchTaskTemplateOptions() {
+  const { data } = await http.get<{ templates: TaskTemplate[]; defaults: TemplateDefaults }>('/task-templates/options')
   return data
+}
+
+export async function setTemplateDefault(category: TemplateCategory, templateId: number | null) {
+  await http.patch('/task-templates/defaults', { category, template_id: templateId })
 }
 
 export async function createTaskTemplate(payload: { name: string; config: Record<string, any> }) {

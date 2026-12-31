@@ -20,6 +20,10 @@ from app.extensions.runtime.account_manager import DatabaseAccountManager
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 from app.schemas.task_browse import SharePreviewBatchIn, SharePreviewBatchItemOut, SharePreviewBatchOut
+from app.services.drama_filters import (
+    ROOTS, FileGroup, ShareFilters, is_dir as _bool_is_dir, item_fid as _pick_fid,
+    item_name as _pick_name, item_size as _pick_size, updated_at as _pick_updated_at,
+)
 from app.services.invalid_share_links import upsert_invalid_share_link
 from app.services.share_preview_batch_cache import (
     get_cached_preview_batch_item,
@@ -119,60 +123,6 @@ def _should_persist_invalid_share_link(message: str | None) -> bool:
     return True
 
 
-def _bool_is_dir(payload: dict) -> bool:
-    if payload.get("is_dir") is not None:
-        return bool(payload.get("is_dir"))
-    if payload.get("isdir") is not None:
-        return str(payload.get("isdir")) in ("1", "true", "True")
-    if payload.get("dir") is not None:
-        return bool(payload.get("dir"))
-    if payload.get("kind") in ("folder", "dir", "directory"):
-        return True
-    if payload.get("kind") in ("file",):
-        return False
-    if payload.get("type") in ("folder", "dir"):
-        return True
-    if payload.get("type") in ("file",):
-        return False
-    if payload.get("file_type") is not None:
-        value = str(payload.get("file_type"))
-        if value in ("0", "dir", "folder"):
-            return True
-        if value in ("1", "file"):
-            return False
-    return False
-
-
-def _pick_name(payload: dict) -> str:
-    return str(
-        payload.get("file_name")
-        or payload.get("server_filename")
-        or payload.get("fileName")
-        or payload.get("name")
-        or payload.get("title")
-        or payload.get("fid")
-        or payload.get("fs_id")
-        or ""
-    )
-
-
-def _pick_fid(payload: dict) -> str:
-    return str(payload.get("fid") or payload.get("fs_id") or payload.get("file_id") or payload.get("id") or payload.get("fileId") or "")
-
-
-def _pick_updated_at(payload: dict):
-    return payload.get("updated_at") or payload.get("update_time") or payload.get("mtime") or payload.get("modified_at")
-
-
-def _pick_size(payload: dict) -> int | None:
-    if payload.get("size") is None:
-        return None
-    try:
-        return int(payload.get("size"))
-    except (TypeError, ValueError):
-        return None
-
-
 video_exts = {
     ".mp4",
     ".mkv",
@@ -241,19 +191,8 @@ def fetch_share_file_list_grouped(
     db: Session,
     shareurl: str,
     account_name: str | None = None,
-    max_depth: int = 3,
-    folder_filter: str = "",
-    folder_exclude: str = "",
-    folder_filter_mode: str = "",
-    folder_exclude_mode: str = "",
-    folder_priority: str = "",
-    folder_priority_mode: str = "",
-    filter_year: str | None = None,
-) -> list[tuple[list[dict[str, Any]], str, Any, str]]:
-    """按子目录分组返回文件列表和目录标识。
-    链接有 fid 时返回一组，无 fid 时每个子目录一组。"""
-    from app.extensions.runtime.account_manager import DatabaseAccountManager
-
+    *, filters: ShareFilters, stats: dict | None = None, share_cache=None,
+) -> list[FileGroup]:
     drive_type = AdapterRegistry.detect_drive_type(shareurl)
     if drive_type is None:
         return []
@@ -304,139 +243,18 @@ def fetch_share_file_list_grouped(
     if not stoken:
         return []
 
-    folder_keywords = [kw.strip().lower() for kw in folder_filter.split("|") if kw.strip()] if folder_filter else []
-    folder_exclude_keywords = [kw.strip().lower() for kw in folder_exclude.split("|") if kw.strip()] if folder_exclude else []
-    folder_filter_is_any = str(folder_filter_mode or "all").strip().lower() == "any"
-    folder_exclude_is_all = str(folder_exclude_mode or "any").strip().lower() == "all"
-    folder_priority_keywords = [kw.strip().lower() for kw in folder_priority.split("|") if kw.strip()] if folder_priority else []
-    folder_priority_is_any = str(folder_priority_mode or "all").strip().lower() == "any"
+    def read(fid: str, full: bool):
+        try:
+            response = adapter.get_detail(pwd_id, stoken, fid, fetch_share_full_path=int(full))
+        except Exception:
+            return None
+        if not _valid_detail(response):
+            return None
+        return (response or {}).get('data')
 
-    def _is_priority_match(dir_name: str) -> bool:
-        """判断目录名是否匹配优先级关键词"""
-        if not folder_priority_keywords or not dir_name:
-            return False
-        name_lower = dir_name.lower()
-        if folder_priority_is_any:
-            return any(kw in name_lower for kw in folder_priority_keywords)
-        else:
-            return all(kw in name_lower for kw in folder_priority_keywords)
-
-    from app.services.year_filter import share_path_year_reason, year_allowed
-
-    def _collect_from_dir(fid: str, dir_ts: Any = None, dir_name: str = "") -> list[tuple[list[dict[str, Any]], str, Any]]:
-        """收集目录下的文件，按层级分组返回。
-        当目录同时有文件和子目录时，文件单独一组，子目录各自递归成组。
-        不匹配筛选词的目录仍会递归进入，但不收集该层的文件。"""
-
-        def _walk(f: str, depth: int, f_ts: Any, f_name: str = "", is_root: bool = True) -> list[tuple[list[dict[str, Any]], str, Any]]:
-            groups: list[tuple[list[dict[str, Any]], str, Any]] = []
-            if depth > max_depth or not year_allowed(f_name, filter_year):
-                return groups
-            check_path = bool(filter_year and is_root and not f_name)
-            try:
-                detail = adapter.get_detail(pwd_id, stoken, f, fetch_share_full_path=1 if check_path else 0)
-            except Exception:
-                return groups
-            data = (detail or {}).get("data") or {}
-            if check_path:
-                reason = share_path_year_reason(data, f, filter_year)
-                if reason:
-                    logger.info("年份过滤：%s", reason)
-                    return groups
-            raw_items = data.get("list") or []
-            local_files: list[dict[str, Any]] = []
-            # 判断当前目录是否匹配筛选词
-            collect_files = True
-            if folder_keywords and f_name:
-                name_lower = f_name.lower()
-                if folder_filter_is_any:
-                    collect_files = any(kw in name_lower for kw in folder_keywords)
-                else:
-                    collect_files = all(kw in name_lower for kw in folder_keywords)
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                name = str(_pick_name(item) or "").strip()
-                if not year_allowed(name, filter_year):
-                    continue
-                is_dir = bool(_bool_is_dir(item))
-                if is_dir:
-                    sub_fid = str(_pick_fid(item) or "").strip()
-                    if not sub_fid or sub_fid == f:
-                        continue
-                    name_lower = name.lower()
-                    # 过滤：包含关键词的目录直接跳过，不进入
-                    if folder_exclude_keywords:
-                        if folder_exclude_is_all:
-                            if all(kw in name_lower for kw in folder_exclude_keywords):
-                                continue
-                        else:
-                            if any(kw in name_lower for kw in folder_exclude_keywords):
-                                continue
-                    # 递归进入子目录（无论是否匹配筛选词）
-                    groups.extend(_walk(sub_fid, depth + 1, _pick_updated_at(item), f_name=name, is_root=False))
-                else:
-                    local_files.append({
-                        "file_name": name,
-                        "is_dir": False,
-                        "size": _pick_size(item),
-                        "updated_at": _pick_updated_at(item),
-                    })
-            if local_files and collect_files:
-                groups.append((local_files, f, f_ts, f_name))
-            return groups
-
-        return _walk(fid, 1, dir_ts, f_name=dir_name, is_root=True)
-
-    def _sort_by_priority(groups: list[tuple[list[dict[str, Any]], str, Any]]) -> list[tuple[list[dict[str, Any]], str, Any]]:
-        """按优先级排序：匹配关键词的文件夹排前面"""
-        if not folder_priority_keywords:
-            return groups
-        
-        priority_groups = []
-        normal_groups = []
-        for g in groups:
-            # g 是 (files, fid, ts, dir_name) 的元组
-            dir_name = g[3] if len(g) > 3 else ""
-            if _is_priority_match(dir_name):
-                priority_groups.append(g)
-            else:
-                normal_groups.append(g)
-        
-        # 优先级组排前面，保持各自内部顺序
-        return priority_groups + normal_groups
-
-    # 有 fid 的情况：跟原逻辑一样，返回一组
-    if extracted_pdir_fid:
-        groups = _collect_from_dir(extracted_pdir_fid)
-        if groups:
-            return _sort_by_priority(groups)
-        return []
-
-    # 无 fid 的情况：按根目录下的子目录分组
-    try:
-        detail = adapter.get_detail(pwd_id, stoken, "")
-    except Exception:
-        return []
-
-    raw_items = (((detail or {}).get("data") or {}).get("list")) or []
-    groups: list[tuple[list[dict[str, Any]], str, Any]] = []
-
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        is_dir = bool(_bool_is_dir(item))
-        if is_dir:
-            sub_fid = str(_pick_fid(item) or "").strip()
-            if not sub_fid:
-                continue
-            sub_name = str(_pick_name(item) or "").strip()
-            sub_groups = _collect_from_dir(sub_fid, _pick_updated_at(item), dir_name=sub_name)
-            for g in sub_groups:
-                if g[0]:
-                    groups.append(g)
-
-    return _sort_by_priority(groups)
+    if share_cache is not None:
+        read = share_cache.reader(adapter, pwd_id, passcode, read)
+    return filters.collect(read, str(extracted_pdir_fid or ''), stats=stats)
 
 
 def preview_share_batch(db: Session, payload: SharePreviewBatchIn) -> tuple[SharePreviewBatchOut, bool]:
@@ -697,7 +515,12 @@ def preview_share_batch(db: Session, payload: SharePreviewBatchIn) -> tuple[Shar
     return SharePreviewBatchOut(items=items), bool(invalid_changed or cache_changed)
 
 
-def validate_share_links_streaming(db: Session, shareurls: list[str]):
+def _valid_detail(response):
+    return (isinstance(response, dict) and response.get('code') in (None, 0, '0')
+            and response.get('status') in (None, 200, '200'))
+
+
+def validate_share_links_streaming(db: Session, shareurls: list[str], *, share_cache=None, account_name=None, needs_path=False):
     """生成器版本：验证完一个链接立即返回结果，不等全部完成。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from app.schemas.task_browse import ShareValidateItemOut
@@ -763,6 +586,8 @@ def validate_share_links_streaming(db: Session, shareurls: list[str]):
                     int(getattr(x, "id", 0) or 0),
                 )
             )
+            if account_name:
+                rows.sort(key=lambda row: row.name != account_name)
             accounts_by_drive[drive_type] = rows
         except Exception:
             accounts_by_drive[drive_type] = []
@@ -822,17 +647,26 @@ def validate_share_links_streaming(db: Session, shareurls: list[str]):
                 message = (token_response or {}).get("message") or "获取分享 token 失败"
                 last_error = f"账号 {name}: {str(message)}"
                 continue
+            def read(fid, full):
+                response = adapter.get_detail(pwd_id, stoken, fid, fetch_share_full_path=int(full))
+                if not _valid_detail(response):
+                    raise ValueError((response or {}).get('message') or '读取分享目录失败')
+                return response.get('data')
+
             try:
-                detail = adapter.get_detail(pwd_id, stoken, pdir_fid or "")
+                if share_cache is not None:
+                    read = share_cache.reader(adapter, pwd_id, passcode, read)
+                fid = str(pdir_fid or '')
+                listing = read(fid, needs_path and fid not in ROOTS)
             except Exception as e:
                 last_error = f"账号 {name}: {_safe_error(e)}"
                 continue
-            raw_items = (((detail or {}).get("data") or {}).get("list")) or []
+            raw_items = (listing or {}).get('list') or []
             if raw_items:
                 ok = True
                 break
             else:
-                last_error = detail.get("message") if isinstance(detail, dict) and detail.get("message") else "链接内容为空"
+                last_error = '链接内容为空'
                 continue
 
         result = ShareValidateItemOut(

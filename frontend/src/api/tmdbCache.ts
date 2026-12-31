@@ -48,6 +48,11 @@ export async function purgeTMDBCache(payload: { retention_days: number }) {
   return response.data
 }
 
+export async function purgeUnlinkedTMDBCache() {
+  const response = await http.post<{ deleted: number }>('/tmdb/cache/purge-unlinked')
+  return response.data
+}
+
 export async function setTMDBCacheTTL(payload: { media_type: string; tmdb_id: number; ttl_seconds: number }) {
   const response = await http.post<{ updated: boolean; status: TMDBCacheStatus }>('/tmdb/cache/set-ttl', payload)
   return response.data

@@ -520,7 +520,7 @@ class TelegramBotActions:
         return _task_to_dict(self.db, task)
 
     def delete_task(self, task_id: int) -> None:
-        delete_task(self.db, int(task_id))
+        delete_task(self.db, int(task_id), can_write_sync=True)
         self.db.commit()
 
     def save_task(self, *, task_id: int | None = None, payload: dict[str, Any]) -> dict[str, Any]:
@@ -706,7 +706,7 @@ class TelegramBotActions:
         return {
             "raw_text": raw_text,
             "shareurl": shareurl_value,
-            "resolved_shareurl": _rewrite_shareurl_with_fid(shareurl_value, getattr(preview_item, "resolved_pdir_fid", None) or str(extracted_pdir_fid or "") or None),
+            "resolved_shareurl": shareurl_value,
             "drive_type": drive_type,
             "parsed": True,
             "pwd_id": pwd_id,
@@ -714,7 +714,7 @@ class TelegramBotActions:
             "preview_ok": bool(getattr(preview_item, "ok", False)),
             "preview_message": getattr(preview_item, "message", None),
             "suggested_account_name": getattr(preview_item, "suggested_account_name", None),
-            "resolved_pdir_fid": getattr(preview_item, "resolved_pdir_fid", None) or str(extracted_pdir_fid or "") or None,
+            "resolved_pdir_fid": str(extracted_pdir_fid or "") or None,
             "latest_video": latest_video,
             "matched_task": _task_to_dict(self.db, task) if task is not None else None,
         }
@@ -733,8 +733,14 @@ class TelegramBotActions:
         ignore_extension: bool | None = None,
         tmdb_id: int | None = None,
         tmdb_media_type: str | None = None,
+        addition: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        options = addition or {}
+        keys = ('min_size', 'filter_words', 'file_filter', 'file_filter_mode', 'filter_year',
+                'year_filter_enabled', 'file_min_date', 'filename_min_date', 'dir_min_date', 'folder_filter', 'folder_exclude',
+                'folder_filter_mode', 'folder_exclude_mode', 'folder_priority', 'folder_priority_mode', 'rename_mode')
         payload = SharePreviewIn(
+            **{key: options[key] for key in keys if options.get(key) is not None},
             shareurl=str(shareurl or "").strip(),
             account_name=str(account_name or "").strip() or None,
             pdir_fid=str(pdir_fid or "").strip() or None,
@@ -753,9 +759,15 @@ class TelegramBotActions:
         data["shareurl"] = payload.shareurl
         data["resolved_shareurl"] = _rewrite_shareurl_with_fid(payload.shareurl, resolved_fid or payload.pdir_fid)
         items = list(data.get("items") or [])
+        reasons = {'filtered_by_year': '年份不符', 'filtered_by_keyword': '匹配过滤词',
+                   'filtered_by_size': '大小小于阈值', 'filtered_by_file_filter': '不包含筛选词',
+                   'filtered_by_file_date': '早于文件时间过滤', 'filtered_by_filename_date': '文件名日期早于设定日期',
+                   'filtered_by_search': '不匹配筛选规则'}
         for item in items:
             if not isinstance(item, dict):
                 continue
+            item['filter_reason'] = item.get('filtered_by_folder') or item.get('skip_reason') or next(
+                (text for key, text in reasons.items() if item.get(key)), None)
             item["updated_at_display"] = _format_display_datetime(item.get("updated_at"))
         items.sort(key=lambda x: (not bool(x.get("is_dir")), -_to_sort_ts(x.get("updated_at")), str(x.get("name") or "").lower()))
         data["items"] = items

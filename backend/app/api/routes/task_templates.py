@@ -1,18 +1,27 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.core.deps import require_permissions
+from app.core.permissions import TASK_WRITE
 from app.db.session import get_db
+from app.models.system_setting import SystemSetting
 from app.models.task_template import TaskTemplate
 from app.services.drama_sizes import size_steps
 
 router = APIRouter()
+DEFAULT_KEYS = {"电视剧": "default_drama_template_id", "综艺": "default_variety_template_id"}
+
+
+class TemplateDefaultIn(BaseModel):
+    category: Literal["电视剧", "综艺"]
+    template_id: int | None = Field(gt=0)
 
 
 class TemplateIn(BaseModel):
@@ -54,6 +63,33 @@ def list_templates(db: Session = Depends(get_db)):
     return [_to_out(r) for r in rows]
 
 
+@router.get("/options")
+def template_options(db: Session = Depends(get_db)):
+    templates = list_templates(db)
+    ids = {str(t.id): t.id for t in templates}
+    settings = db.scalars(select(SystemSetting).where(SystemSetting.key.in_(DEFAULT_KEYS.values())))
+    values = {s.key: s.value for s in settings}
+    defaults = {category: ids.get(values.get(key, "")) for category, key in DEFAULT_KEYS.items()}
+    return {"templates": templates, "defaults": defaults}
+
+
+@router.patch("/defaults", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def set_template_default(payload: TemplateDefaultIn, db: Session = Depends(get_db)):
+    key = DEFAULT_KEYS[payload.category]
+    if payload.template_id is not None and db.get(TaskTemplate, payload.template_id) is None:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    row = db.scalar(select(SystemSetting).where(SystemSetting.key == key))
+    if payload.template_id is None:
+        if row is not None:
+            db.delete(row)
+    elif row is None:
+        db.add(SystemSetting(key=key, value=str(payload.template_id)))
+    else:
+        row.value = str(payload.template_id)
+    db.commit()
+    return payload
+
+
 @router.post("", response_model=TemplateOut)
 def create_template(payload: TemplateIn, db: Session = Depends(get_db)):
     size_steps(payload.config.get('min_size'))
@@ -87,6 +123,9 @@ def delete_template(template_id: int, db: Session = Depends(get_db)):
     row = db.execute(select(TaskTemplate).where(TaskTemplate.id == template_id)).scalars().first()
     if row is None:
         raise HTTPException(status_code=404, detail="模板不存在")
+    db.execute(delete(SystemSetting).where(
+        SystemSetting.key.in_(DEFAULT_KEYS.values()), SystemSetting.value == str(template_id)
+    ))
     db.delete(row)
     db.commit()
     return {"success": True}

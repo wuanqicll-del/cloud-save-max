@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 class ResourceSearchSourceItemOut(BaseModel):
     key: str = Field(min_length=1, max_length=32)
     enabled: bool
+    recheck_delay_seconds: int | None = Field(default=None, ge=0, le=30)
     server: str | None = Field(default=None, max_length=512)
     username: str | None = Field(default=None, max_length=256)
     password: str | None = Field(default=None, max_length=256)
@@ -18,6 +19,7 @@ class ResourceSearchSourceListOut(BaseModel):
 
 class ResourceSearchSourceUpdateIn(BaseModel):
     enabled: bool | None = None
+    recheck_delay_seconds: int | None = Field(default=None, strict=True, ge=0, le=30)
     server: str | None = Field(default=None, max_length=512)
     username: str | None = Field(default=None, max_length=256)
     password: str | None = Field(default=None, max_length=256)

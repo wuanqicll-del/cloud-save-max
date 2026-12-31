@@ -264,12 +264,13 @@ class TmdbMagicRename(MagicRename):
         return self._resolved_pattern, self._resolved_replace
 
     def for_folder(self, names: Iterable[str]) -> TmdbMagicRename:
-        if not self.plan.ordered_numbers:
+        if not self.plan.ordered_numbers and not self.plan.table:
             return self
         from app.services.drama_share_consecutive import standard_episode
 
         aggregate = getattr(self, '_aggregate', False)
-        plan = TmdbPlan(season=self.season, ordered_numbers=self.plan.ordered_numbers)
+        # Only the official episode table is shared. Source annotations belong to one folder.
+        plan = TmdbPlan(season=self.season, table=self.plan.table, ordered_numbers=self.plan.ordered_numbers)
         _map_sources(plan, (name for name in names if not (aggregate and standard_episode(name))))
         engine = TmdbMagicRename(taskname=self.taskname, plan=plan, template=self.template)
         engine._aggregate = aggregate

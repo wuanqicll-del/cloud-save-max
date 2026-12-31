@@ -15,7 +15,7 @@ import {
   updateTask,
   updateTaskSchedulerSetting,
 } from '@/api/tasks'
-import { deleteSyncTask, fetchSyncTasks } from '@/api/syncTasks'
+import { fetchSyncTasks } from '@/api/syncTasks'
 import AggregateResetButton from '@/components/tasks/AggregateResetButton.vue'
 import { fetchDriveAccounts, fetchPlugins } from '@/api/extensions'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
@@ -411,17 +411,9 @@ function closeDeleteDialog() {
 
 async function confirmDelete() {
   const task = deleteDialog.task
-  if (!task) return
+  if (!task || deleteDialog.loading) return
   deleteDialog.loading = true
   try {
-    // 先删除关联的同步任务
-    const taskUid = String(task.task_uid || '').trim()
-    if (taskUid) {
-      const linked = syncTasks.value.filter((t) => Array.isArray(t.drama_task_uids) && t.drama_task_uids.some((uid) => String(uid || '').trim() === taskUid))
-      for (const st of linked) {
-        try { await deleteSyncTask(st.id) } catch { /* 忽略单个删除失败 */ }
-      }
-    }
     await deleteTask(task.id)
     const name = String(task.taskname || '').trim()
     ElMessage({
@@ -865,7 +857,7 @@ async function confirmRunAll() {
 async function confirmStopCompleted() {
   try {
     await ElMessageBox.confirm(
-      '确认一键停止（禁用）所有“已完结”的追剧任务吗？\n\n- 仅处理：已启用 + 已关联 TMDB(tv)\n- 依据 TMDB 缓存的 status=Ended/Canceled 判断完结',
+      '确认停止所有已完结的追剧任务吗？仅处理已启用且关联 TMDB 剧集的任务。\n\n包括整剧完结、已取消，以及最新季大结局已播出且暂无下一集的任务。下一季开播后需手动重新启用。',
       '停止已完结任务',
       {
         type: 'warning',
@@ -1229,7 +1221,10 @@ onBeforeUnmount(() => {
           确认删除任务 <span style="font-weight: 600">{{ deleteDialog.task?.taskname || '' }}</span> 吗？
         </div>
         <div style="margin-top: 6px; color: var(--el-text-color-secondary)">
-          删除后不可恢复，执行记录也会一并删除。
+          将一并删除执行记录、进度、快照、待清理记录，以及仅此任务使用的同步任务、同步记录和 TMDB 缓存。此操作不可撤销。
+        </div>
+        <div style="margin-top: 6px">
+          共用的同步任务和缓存会保留。不会删除网盘或本地文件、目录。
         </div>
       </div>
       <template #footer>

@@ -5,8 +5,8 @@ import { deleteMagicRegexRule, fetchMagicRegexRules, upsertMagicRegexRule } from
 import { fetchOpenListConfig, patchOpenListConfig } from '@/api/openlist'
 import { fetchResourceSearchSources, patchResourceSearchSource } from '@/api/resourceSearch'
 import { fetchTMDBConfig, patchTMDBConfig } from '@/api/tmdb'
-import { fetchTaskTemplates, createTaskTemplate, updateTaskTemplate, deleteTaskTemplate } from '@/api/taskTemplates'
-import type { TaskTemplate } from '@/api/taskTemplates'
+import { fetchTaskTemplateOptions, createTaskTemplate, updateTaskTemplate, deleteTaskTemplate, setTemplateDefault, templateCategories } from '@/api/taskTemplates'
+import type { TaskTemplate, TemplateCategory, TemplateDefaults } from '@/api/taskTemplates'
 import OpenListPathInput from '@/components/OpenListPathInput.vue'
 import { TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
@@ -27,6 +27,8 @@ const activeTab = ref('magic_regex')
 const templates = reactive({
   loading: false,
   list: [] as TaskTemplate[],
+  defaults: { 电视剧: null, 综艺: null } as TemplateDefaults,
+  saving: null as TemplateCategory | null,
   dialogVisible: false,
   editingId: null as number | null,
   form: {
@@ -50,7 +52,7 @@ const TEMPLATE_FIELDS = [
   { key: 'search_exclude', label: '搜索过滤词', type: 'keyword', hint: '搜索结果标题包含这些词将被过滤，用 | 分隔' },
   { key: 'folder_filter', label: '文件夹筛选', type: 'keyword', hint: '只转存文件夹名称包含这些词的目录，用 | 分隔' },
   { key: 'folder_exclude', label: '文件夹过滤', type: 'keyword', hint: '跳过文件夹名称包含这些词的目录，用 | 分隔' },
-  { key: 'folder_priority', label: '文件夹优先级', type: 'keyword', hint: '匹配的文件夹将优先转存，用 | 分隔' },
+  { key: 'folder_priority', label: '文件夹优先级', type: 'keyword', hint: '用 | 分隔。每个分享有匹配时只用匹配目录及其子目录，即使为空也不回退。' },
   { key: 'auto_update_file_min_date', label: '自动更新文件时间过滤', type: 'switch', hint: '追剧进度追上最新集数时自动更新文件时间过滤' },
   { key: 'filter_words', label: '关键词过滤', type: 'filter_words', hint: '转存时过滤掉文件名包含这些关键词的文件' },
   { key: 'file_filter', label: '关键词筛选', type: 'keyword', hint: '只转存文件名包含这些关键词的文件，用 | 分隔' },
@@ -71,6 +73,7 @@ const resourceSearch = reactive({
   pansou: {
     enabled: false,
     server: '',
+    recheckDelaySeconds: 8,
   },
 })
 
@@ -84,7 +87,7 @@ const tmdb = reactive({
 })
 
 const AGGREGATE_DIRECTORY_FIELDS = [
-  { key: 'quark', label: '夸克目录头', placeholder: '例如：/夸克网盘' },
+  { key: 'quark', label: '资源盘目录头', placeholder: '资源盘在 OpenList 中的挂载路径' },
   { key: 'drive115', label: '115 目录头', placeholder: '例如：/115网盘' },
   { key: 'transit', label: '下载中转目录头', placeholder: '例如：/本地硬盘/下载' },
   { key: 'library_source', label: '入库源目录头', placeholder: '留空时跟随 115 上传目标' },
@@ -193,6 +196,7 @@ function applySources(list: ResourceSearchSourceItem[]) {
   if (ps) {
     resourceSearch.pansou.enabled = Boolean(ps.enabled)
     resourceSearch.pansou.server = String(ps.server || '')
+    resourceSearch.pansou.recheckDelaySeconds = ps.recheck_delay_seconds ?? 8
   }
   // 默认选中已启用的搜索源
   if (resourceSearch.cloudsaver.enabled) {
@@ -398,9 +402,15 @@ async function saveSource(key: 'cloudsaver' | 'pansou') {
   resourceSearch.savingKey = key
   try {
     if (key === 'pansou') {
+      const delay = resourceSearch.pansou.recheckDelaySeconds
+      if (!Number.isInteger(delay) || delay < 0 || delay > 30) {
+        ElMessage.warning('补查等待时间请输入 0 到 30 之间的整数')
+        return
+      }
       await patchResourceSearchSource('pansou', {
         enabled: Boolean(resourceSearch.pansou.enabled),
         server: resourceSearch.pansou.server ? String(resourceSearch.pansou.server).trim() : null,
+        recheck_delay_seconds: delay,
       })
       ElMessage.success('已保存')
       await refreshSources()
@@ -497,9 +507,24 @@ const customRules = computed(() => rules.value.filter((r) => !r.built_in))
 async function loadTemplates() {
   templates.loading = true
   try {
-    templates.list = await fetchTaskTemplates()
+    const options = await fetchTaskTemplateOptions()
+    templates.list = options.templates
+    templates.defaults = options.defaults
   } finally {
     templates.loading = false
+  }
+}
+
+async function saveDefault(category: TemplateCategory, id?: number | null) {
+  templates.saving = category
+  try {
+    await setTemplateDefault(category, id ?? null)
+    templates.defaults[category] = id ?? null
+    ElMessage.success(`${category}默认模板已${id ? '保存' : '清空'}`)
+  } catch {
+    ElMessage.error('默认模板保存失败')
+  } finally {
+    templates.saving = null
   }
 }
 
@@ -690,6 +715,20 @@ onMounted(() => {
               <el-button type="primary" size="small" :disabled="!canWrite" @click="openTemplateCreate">新增模板</el-button>
             </div>
           </template>
+          <el-form label-position="top" class="template-defaults">
+            <el-form-item v-for="category in templateCategories" :key="category" :label="`${category}默认模板`">
+              <el-select
+                :model-value="templates.defaults[category]"
+                :disabled="!canWrite || templates.loading || !!templates.saving"
+                :loading="templates.saving === category"
+                clearable
+                placeholder="关联 TMDB 时不自动选择"
+                @change="saveDefault(category, $event)"
+              >
+                <el-option v-for="t in templates.list" :key="t.id" :label="t.name" :value="t.id" />
+              </el-select>
+            </el-form-item>
+          </el-form>
           <el-table :data="templates.list" :loading="templates.loading" style="width: 100%">
             <el-table-column prop="name" label="模板名称" />
             <el-table-column label="操作" width="160" fixed="right">
@@ -787,7 +826,7 @@ onMounted(() => {
 
       <el-tab-pane label="资源搜索" name="resource_search">
         <div class="page__hint">
-          <div>任务名称输入框会使用这里的搜索源进行资源建议。</div>
+          <div>点击任务名称旁的「搜索」或任务自动换链时，会使用这里启用的搜索源。</div>
           <div>CloudSaver 密码不回显；如需修改请重新输入后保存。</div>
         </div>
 
@@ -816,6 +855,10 @@ onMounted(() => {
             <template v-if="resourceSearch.selectedSource === 'pansou'">
               <el-form-item label="服务器">
                 <el-input v-model="resourceSearch.pansou.server" placeholder="例如：https://so.252035.xyz" />
+              </el-form-item>
+              <el-form-item label="补查等待时间（秒）">
+                <el-input-number v-model="resourceSearch.pansou.recheckDelaySeconds" :min="0" :max="30" :precision="0" :disabled="!canWrite" />
+                <div class="form-item-hint">首轮返回后等待 0～30 秒再补查一次。手动搜索先展示首轮结果，再追加新资源；自动换链合并后筛选。默认 8 秒，设为 0 不补查。</div>
               </el-form-item>
             </template>
 
@@ -979,7 +1022,7 @@ onMounted(() => {
             </el-form-item>
             <template v-if="openlist.aggregateDefaultsLoaded">
               <el-divider content-position="left">聚合同步默认设置</el-divider>
-              <div class="page__hint">仅用于新建聚合任务。夸克目录头后接夸克保存路径，其余目录头后接 115 保存路径。入库源留空时跟随 115 上传目标。</div>
+              <div class="page__hint">仅用于新建聚合任务。资源盘目录头后接资源盘保存路径，其余目录头后接 115 保存路径。入库源留空时跟随 115 上传目标。</div>
               <el-form-item v-for="field in AGGREGATE_DIRECTORY_FIELDS" :key="field.key" :label="field.label">
                 <OpenListPathInput v-model="aggregateDefaults[field.key]" :placeholder="field.placeholder" :disabled="!canWrite || openlist.loading" />
               </el-form-item>
@@ -1106,6 +1149,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.template-defaults {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  column-gap: 16px;
+}
 .page {
   padding: 16px;
 }

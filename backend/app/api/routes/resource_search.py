@@ -9,7 +9,7 @@ from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.schemas.resource_search import ResourceSearchSourceListOut, ResourceSearchSourceUpdateIn
 from app.services import audit
-from app.services.resource_search import get_quark_share_author, list_sources, update_source
+from app.services.resource_search import cache_clear, get_quark_share_author, list_sources, update_source
 
 
 router = APIRouter()
@@ -51,5 +51,5 @@ def patch_resource_search_source(
         success=True,
     )
     db.commit()
+    cache_clear()
     return ResourceSearchSourceListOut(sources=list_sources(db))
-

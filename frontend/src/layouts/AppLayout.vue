@@ -35,7 +35,7 @@ const isDark = computed({
   },
 })
 
-const versionText = 'v26.12.28'
+const versionText = 'v26.12.31'
 
 function getInitialTheme(): 'light' | 'dark' {
   if (typeof window === 'undefined') return 'light'

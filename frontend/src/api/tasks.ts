@@ -113,6 +113,7 @@ export async function previewShare(payload: {
   file_filter?: string | null
   file_filter_mode?: string | null
   file_min_date?: string | null
+  filename_min_date?: string | null
   dir_min_date?: string | null
   folder_filter?: string | null
   folder_exclude?: string | null
@@ -155,67 +156,46 @@ export interface ValidateStreamItem {
   message?: string | null
 }
 
-export function validateShareLinksStream(
+export async function readTaskEvents<T>(stream: ReadableStream<Uint8Array>, onItem: (item: T) => void) {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) throw new Error('响应提前结束')
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+        const payload = line.slice(6).trim()
+        if (payload === '[DONE]') return
+        onItem(JSON.parse(payload) as T)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+export async function validateShareLinksStream(
   shareurls: string[],
   onItem: (item: ValidateStreamItem) => void,
-  onDone: () => void,
-  onError: (err: Error) => void,
-): AbortController {
-  const controller = new AbortController()
-  const urls = (shareurls || []).map((x) => String(x || '').trim()).filter(Boolean)
-  if (!urls.length) {
-    onDone()
-    return controller
-  }
+  signal: AbortSignal,
+) {
+  if (!shareurls.length) return
   const base = (http.defaults?.baseURL || '').replace(/\/+$/, '')
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   const auth = useAuthStore()
   if (auth.accessToken) headers.Authorization = `Bearer ${auth.accessToken}`
-  fetch(`${base}/tasks/share/validate_stream`, {
+  const resp = await fetch(`${base}/tasks/share/validate_stream`, {
     method: 'POST',
     headers,
     credentials: 'include',
-    body: JSON.stringify({ shareurls: urls }),
-    signal: controller.signal,
+    body: JSON.stringify({ shareurls }),
+    signal,
   })
-    .then(async (resp) => {
-      if (!resp.ok) {
-        onError(new Error(`HTTP ${resp.status}`))
-        return
-      }
-      const reader = resp.body?.getReader()
-      if (!reader) {
-        onError(new Error('无法读取流'))
-        return
-      }
-      const decoder = new TextDecoder()
-      let buffer = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith('data: ')) continue
-          const payload = trimmed.slice(6)
-          if (payload === '[DONE]') {
-            onDone()
-            return
-          }
-          try {
-            const item = JSON.parse(payload) as ValidateStreamItem
-            onItem(item)
-          } catch {
-            // 忽略解析错误
-          }
-        }
-      }
-      onDone()
-    })
-    .catch((err) => {
-      if (err.name !== 'AbortError') onError(err)
-    })
-  return controller
+  if (!resp.ok || !resp.body) throw new Error('无法读取验链结果')
+  await readTaskEvents(resp.body, onItem)
 }

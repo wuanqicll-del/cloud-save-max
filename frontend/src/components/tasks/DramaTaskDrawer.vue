@@ -7,8 +7,8 @@ import { browseDrive, fetchMagicRegex, fetchTasks, mkdirDrive, previewShare, val
 import { fetchTMDBConfig } from '@/api/tmdb'
 import { fetchTaskSuggestions } from '@/api/resourceSearch'
 import { fetchSharerFilterSettings } from '@/api/systemSettings'
-import { fetchTaskTemplates, createTaskTemplate } from '@/api/taskTemplates'
-import type { TaskTemplate } from '@/api/taskTemplates'
+import { fetchTaskTemplateOptions, createTaskTemplate } from '@/api/taskTemplates'
+import type { TaskTemplate, TemplateDefaults } from '@/api/taskTemplates'
 import type { DriveAccountItem, PluginItem } from '@/types/extensions'
 import type { TMDBBrief } from '@/types/media'
 import type { AggregateDefaults } from '@/types/openlist'
@@ -59,7 +59,6 @@ const props = withDefaults(
     submitting?: boolean
     presetTaskname?: string
     presetTmdb?: { tmdb_id: number; tmdb_media_type: 'movie' | 'tv' } | null
-    autoDeepSuggest?: boolean
     aggregateProgress?: TaskItem['aggregate_progress']
     aggregateRunning?: boolean
   }>(),
@@ -69,7 +68,6 @@ const props = withDefaults(
     syncTasks: () => [],
     presetTaskname: '',
     presetTmdb: null,
-    autoDeepSuggest: false,
   },
 )
 
@@ -94,7 +92,6 @@ const state = reactive({
   account_choice: '' as string,
   auto_update_shareurl: true,
   aggregate: false,
-  aggregate_auto_update_shareurl: true,
   quark_account_name: '',
   quark_savepath: '',
   aggregate_sync_uids: ['', '', ''],
@@ -140,6 +137,10 @@ const canSyncWrite = computed(() => auth.permissions.includes(SYNC_WRITE))
 
 const templateList = ref<TaskTemplate[]>([])
 const selectedTemplateId = ref<number | null>(null)
+let templateDefaults: TemplateDefaults | undefined
+let templatesReady: Promise<unknown>
+let templateLoad = 0
+let templateSelection = 0
 const saveTemplateDialogVisible = ref(false)
 const saveTemplateName = ref('')
 
@@ -192,16 +193,13 @@ const syncPathPicker = reactive({
 const taskSuggestions = reactive({
   visible: false,
   loading: false,
-  verifying: false,
-  deep: 0 as 0 | 1,
+  receiving: false,
+  verifying: 0,
+  filtered: 0,
   runId: 0,
   items: [] as TaskSuggestionItemExt[],
   hideTimer: null as any,
-  searchTimer: null as any,
-  focused: false,
   notice: '' as string,
-  lastQuery: '' as string,
-  lastDeep: 0 as 0 | 1,
   selectedItem: null as TaskSuggestionItemExt | null,
   _abortController: null as AbortController | null,
 })
@@ -216,14 +214,21 @@ const tmdbLink = reactive({
   items: [] as TMDBBrief[],
   selectedId: 0,
   detailsById: {} as Record<number, any>,
-  loadingById: {} as Record<number, boolean>,
+  loadingById: {} as Partial<Record<number, Promise<void>>>,
 })
 
 const activeAccounts = computed(() => {
   return props.accounts.filter((item) => Boolean(item.enabled) && item.runtime_status === 'active')
 })
 const mainAccounts = computed(() => activeAccounts.value.filter((item) => !state.aggregate || item.drive_type === '115'))
-const quarkAccounts = computed(() => activeAccounts.value.filter((item) => item.drive_type === 'quark'))
+const resourceAccounts = computed(() => activeAccounts.value.filter((item) => item.drive_type && item.drive_type !== '115'))
+const resourceDrive = computed(() => resourceAccounts.value.find((item) => item.name === state.quark_account_name)?.drive_type || null)
+watch([() => state.aggregate, mainAccounts], ([enabled, accounts]) => {
+  if (enabled && !props.task && !state.account_choice && accounts.length === 1) state.account_choice = accounts[0]!.name
+})
+watch([() => state.aggregate, resourceAccounts], ([enabled, accounts]) => {
+  if (enabled && !props.task && !state.quark_account_name && accounts.length === 1) state.quark_account_name = accounts[0]!.name
+})
 const aggregateProgress = computed(() => props.aggregateProgress === undefined ? props.task?.aggregate_progress : props.aggregateProgress)
 const aggregateRunning = computed(() => props.aggregateRunning || aggregateProgress.value?.status === 'running')
 const aggregateLocked = computed(() => aggregateRunning.value || Boolean(aggregateProgress.value))
@@ -288,10 +293,7 @@ async function loadAggregateDefaults() {
   }
 }
 
-// 是否设置了重命名规则（pattern和replace都有内容才算）
-const hasRenameRule = computed(() => {
-  return !!(String(state.pattern || '').trim() && String(state.replace || '').trim())
-})
+const hasRenameRule = computed(() => isTmdbRename.value || !!(state.pattern?.trim() && state.replace?.trim()))
 
 const unavailableSelectedAccount = computed(() => {
   if (!state.account_choice) return null
@@ -337,11 +339,6 @@ watch(() => props.syncTasks, (newVal) => {
   if (filtered.length !== newSyncTasks.value.length) newSyncTasks.value = filtered
 }, { deep: true })
 
-// 重命名规则变化时，自动切换自动换链状态
-watch(() => hasRenameRule.value, (hasRule) => {
-  state.auto_update_shareurl = hasRule
-})
-
 const magicRegex = reactive({
   loading: false,
   selectedKey: '' as string,
@@ -379,7 +376,7 @@ const sharePicker = reactive({
   sharerName: '' as string,
   isPreferredSharer: false,
   // Set when the backend blocks the currently opened directory (or cannot resolve a year for it).
-  yearFilterReason: '' as string,
+  folderBlockReason: '' as string,
 })
 
 function changeAggregateMode(enabled: boolean) {
@@ -397,7 +394,7 @@ function changeAggregateMode(enabled: boolean) {
   }
   ordinaryDestination = { account: state.account_choice, path: state.savepath }
   const driveType = driveTypeForAccountName(state.account_choice)
-  if (driveType === 'quark') {
+  if (driveType && driveType !== '115') {
     state.quark_account_name ||= state.account_choice
     state.quark_savepath ||= state.savepath
   }
@@ -406,6 +403,11 @@ function changeAggregateMode(enabled: boolean) {
     state.savepath = ''
   }
   if (!aggregateDefaults.value) void loadAggregateDefaults()
+}
+
+function changeResourceAccount() {
+  resetSuggestions()
+  if (state.shareurl && detectDriveTypeByUrl(state.shareurl) !== resourceDrive.value) state.shareurl = ''
 }
 
 const shareAuto = reactive({
@@ -443,6 +445,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  resetSuggestions()
   window.removeEventListener('resize', onResize)
 })
 
@@ -484,13 +487,11 @@ function showSuggestions() {
     clearTimeout(taskSuggestions.hideTimer)
     taskSuggestions.hideTimer = null
   }
-  taskSuggestions.focused = true
-  taskSuggestions.visible = true
+  if (taskSuggestions.items.length || taskSuggestions.verifying || taskSuggestions.receiving) taskSuggestions.visible = true
 }
 
 function hideSuggestionsLater() {
   if (taskSuggestions.hideTimer) clearTimeout(taskSuggestions.hideTimer)
-  taskSuggestions.focused = false
   taskSuggestions.hideTimer = setTimeout(() => {
     // 如果有选中的搜索结果，不隐藏下拉，保持预览区可见
     if (taskSuggestions.selectedItem) return
@@ -502,22 +503,17 @@ function resetSuggestions() {
   taskSuggestions.runId += 1
   taskSuggestions.visible = false
   taskSuggestions.loading = false
-  taskSuggestions.verifying = false
+  taskSuggestions.receiving = false
+  taskSuggestions.verifying = 0
+  taskSuggestions.filtered = 0
   taskSuggestions.items = []
-  taskSuggestions.focused = false
   taskSuggestions.notice = ''
-  taskSuggestions.lastQuery = ''
-  taskSuggestions.lastDeep = 0
   taskSuggestions.selectedItem = null
   taskSuggestions._abortController?.abort()
   taskSuggestions._abortController = null
   if (taskSuggestions.hideTimer) {
     clearTimeout(taskSuggestions.hideTimer)
     taskSuggestions.hideTimer = null
-  }
-  if (taskSuggestions.searchTimer) {
-    clearTimeout(taskSuggestions.searchTimer)
-    taskSuggestions.searchTimer = null
   }
 }
 
@@ -558,15 +554,13 @@ function posterUrlFromTMDB(path?: string | null) {
 async function ensureTmdbLinkDetail(id: number) {
   const tmdbId = Number(id) || 0
   if (tmdbId <= 0) return
-  if (tmdbLink.detailsById[tmdbId]) return
-  if (tmdbLink.loadingById[tmdbId]) return
-  tmdbLink.loadingById[tmdbId] = true
-  try {
-    const data = await fetchTMDBDetail(tmdbLink.type, tmdbId)
-    tmdbLink.detailsById[tmdbId] = data.data || {}
-  } finally {
-    tmdbLink.loadingById[tmdbId] = false
-  }
+  const { detailsById, loadingById } = tmdbLink
+  if (detailsById[tmdbId]) return
+  // Confirming a search result can race its detail prefetch.
+  loadingById[tmdbId] ??= fetchTMDBDetail(tmdbLink.type, tmdbId)
+    .then((data) => { detailsById[tmdbId] = data.data || {} })
+    .finally(() => { delete loadingById[tmdbId] })
+  return loadingById[tmdbId]
 }
 
 function tvTotalEpisodesFromDetail(detail: any) {
@@ -815,12 +809,14 @@ function applyTmdbAirDates(detail: any) {
 
 // 从影视发现页带着 TMDB 新建任务时，详情不会主动拉，这里补一次
 async function applyTmdbAirDatesForPreset(id: number) {
+  const selection = templateSelection
   try {
     const res = await fetchTMDBDetail('tv', id)
     if (Number(state.tmdb_id) !== id || !props.modelValue) return
     const detail = res?.data || {}
     applyTmdbAirDates(detail)
     fillFilterYearFromDetail(detail, id, 'tv')
+    await selectDefaultTemplate(id, detail, selection)
   } catch {
     return
   }
@@ -829,6 +825,7 @@ async function applyTmdbAirDatesForPreset(id: number) {
 async function confirmTmdbLink() {
   const id = Number(tmdbLink.selectedId) || 0
   if (id <= 0) return
+  const selection = ++templateSelection
   const linkedType = tmdbLink.type
   state.tmdb_id = id
   state.tmdb_media_type = linkedType
@@ -850,6 +847,7 @@ async function confirmTmdbLink() {
     }
     applyTmdbAirDates(detail)
     fillFilterYearFromDetail(detail, id, linkedType)
+    await selectDefaultTemplate(id, detail, selection)
   }
   tmdbLink.visible = false
 }
@@ -862,41 +860,24 @@ function clearTmdbLink() {
   ElMessage.success('已解除关联')
 }
 
-async function verifySuggestions(runId: number, items: TaskSuggestionItemExt[]) {
-  taskSuggestions.verifying = true
-  await loadSharerFilterConfig()
-  if (runId !== taskSuggestions.runId) return
-
-  const allUrls = items.map((x) => x.shareurl).filter(Boolean)
-  const dedup = Array.from(new Set(allUrls))
-
-  const validItems: TaskSuggestionItemExt[] = []
-  let totalReceived = 0
-  let filteredInvalid = 0
-
-  // 取消上一次流式验证
-  if (taskSuggestions._abortController) {
-    taskSuggestions._abortController.abort()
-  }
-
-  taskSuggestions._abortController = validateShareLinksStream(
-    dedup,
-    (row) => {
+async function verifySuggestions(runId: number, items: Map<string, TaskSuggestionItemExt>, signal: AbortSignal, ready: Promise<void>) {
+  taskSuggestions.verifying++
+  try {
+    await ready
+    if (signal.aborted) return
+    await validateShareLinksStream([...items.keys()], (row) => {
       if (runId !== taskSuggestions.runId) return
-      totalReceived++
+      const orig = items.get(row.shareurl)
+      if (!orig) return
+      items.delete(row.shareurl)
       if (!row.ok) {
-        filteredInvalid++
-        return
-      }
-      const orig = items.find((x) => x.shareurl === row.shareurl)
-      if (!orig) {
-        filteredInvalid++
+        taskSuggestions.filtered++
         return
       }
       const filterSharer = !state.aggregate || detectDriveTypeByUrl(orig.shareurl) === 'quark'
       const author = filterSharer ? (row.share_author_name || '').trim() : ''
       if (!state.addition.show_blocked && author && sharerFilterConfig.blocked.includes(author)) {
-        filteredInvalid++
+        taskSuggestions.filtered++
         return
       }
       orig.share_author_name = author || undefined
@@ -904,69 +885,71 @@ async function verifySuggestions(runId: number, items: TaskSuggestionItemExt[]) 
       orig.is_preferred_sharer = isPreferred
       orig.is_blocked_sharer = author ? sharerFilterConfig.blocked.includes(author) : false
       if (filterSharer && state.addition.preferred_only && !isPreferred) {
-        filteredInvalid++
+        taskSuggestions.filtered++
         return
       }
-      validItems.push(orig)
-      taskSuggestions.items = [...validItems]
-    },
-    () => {
-      // 全部完成
-      if (runId === taskSuggestions.runId) {
-        taskSuggestions.items = [...validItems]
-        taskSuggestions.verifying = false
-        const parts: string[] = []
-        if (taskSuggestions.notice) parts.push(taskSuggestions.notice)
-        if (filteredInvalid > 0) parts.push(`已过滤失效链接 ${filteredInvalid} 条`)
-        taskSuggestions.notice = parts.join('；')
-      }
-    },
-    () => {
-      // 出错
-      if (runId === taskSuggestions.runId) {
-        taskSuggestions.verifying = false
-      }
-    },
-  )
+      taskSuggestions.items.push(orig)
+    }, signal)
+  } catch {
+    if (!signal.aborted) taskSuggestions.notice = '部分链接未能完成验证'
+  } finally {
+    if (runId === taskSuggestions.runId) taskSuggestions.verifying--
+  }
 }
 
-async function searchSuggestions(deep: 0 | 1) {
-  if (!props.modelValue) return
-  if (deep === 0 && !taskSuggestions.focused) return
+async function searchSuggestions() {
+  if (!props.modelValue || taskSuggestions.loading) return
   const q = sanitizeSuggestionQuery(state.taskname)
   if (q.length < 2) return
-  // 深度搜索必须先选择账号
-  if (deep === 1 && !state.aggregate && !state.account_choice) {
+  if (!state.aggregate && !state.account_choice) {
     ElMessage.warning('请先选择使用的账号')
     return
   }
+  if (state.aggregate && !resourceDrive.value) return ElMessage.warning('请先选择资源账号')
+  resetSuggestions()
   taskSuggestions.loading = true
-  taskSuggestions.deep = deep
-  taskSuggestions.lastQuery = q
-  taskSuggestions.lastDeep = deep
-  taskSuggestions.notice = ''
-  taskSuggestions.runId += 1
   const runId = taskSuggestions.runId
+  const controller = new AbortController()
+  taskSuggestions._abortController = controller
+  const seen = new Set<string>()
+  let ready: Promise<void> | undefined
   try {
-    let driveType: string | null = state.aggregate ? '__aggregate_drama__' : null
-    if (!state.aggregate && deep === 1) {
-      driveType = driveTypeForAccountName(state.account_choice)
-    }
-    const data = await fetchTaskSuggestions(q, deep, driveType, state.addition?.search_filter || '', state.addition?.search_exclude || '', state.addition?.search_date_from || '', state.addition?.search_filter_mode || '', state.addition?.search_exclude_mode || '', state.addition?.show_blocked)
-    if (runId !== taskSuggestions.runId) return
-    const rawItems = (data.data || []).filter((item) => item?.shareurl && (!state.aggregate || ['115', 'quark'].includes(detectDriveTypeByUrl(item.shareurl) || '')))
-    taskSuggestions.notice = String((data as any)?.message || '').trim()
-    // 先不显示结果，等验证完才增量显示有效的（和夸克自动转存一致）
-    taskSuggestions.items = []
-    taskSuggestions.visible = true
-    if (rawItems.length) {
-      verifySuggestions(runId, rawItems.map((x) => ({ ...x })))
-    } else {
-      taskSuggestions.visible = true
+    const driveType = state.aggregate ? resourceDrive.value : driveTypeForAccountName(state.account_choice)
+    const add = state.addition
+    await fetchTaskSuggestions({
+      q, drive_type: driveType, sf: add?.search_filter, se: add?.search_exclude, df: add?.search_date_from,
+      sfm: add?.search_filter_mode, sem: add?.search_exclude_mode, show_blocked: add?.show_blocked,
+    }, controller.signal, (batch) => {
+      if (runId !== taskSuggestions.runId) return
+      if (!batch.success) throw new Error('搜索未完成')
+      if (taskSuggestions.loading) taskSuggestions.visible = true
+      taskSuggestions.loading = false
+      taskSuggestions.receiving = true
+      if (batch.message && !taskSuggestions.notice.includes(batch.message)) {
+        taskSuggestions.notice = [taskSuggestions.notice, batch.message].filter(Boolean).join('；')
+      }
+      const fresh = new Map<string, TaskSuggestionItemExt>()
+      for (const item of batch.data) {
+        const url = item.shareurl?.trim()
+        if (!url || seen.has(url)) continue
+        if (state.aggregate && detectDriveTypeByUrl(url) !== driveType) continue
+        seen.add(url)
+        fresh.set(url, item)
+      }
+      if (fresh.size) {
+        ready ??= loadSharerFilterConfig()
+        void verifySuggestions(runId, fresh, controller.signal, ready)
+      }
+    })
+  } catch {
+    if (!controller.signal.aborted) {
+      if (taskSuggestions.loading) taskSuggestions.visible = true
+      taskSuggestions.notice = '搜索未完成，请重试'
     }
   } finally {
     if (runId === taskSuggestions.runId) {
       taskSuggestions.loading = false
+      taskSuggestions.receiving = false
     }
   }
 }
@@ -1230,15 +1213,6 @@ async function loadSharerFilterConfig() {
   } catch { /* 忽略 */ }
 }
 
-function scheduleLightSearch() {
-  if (!props.modelValue) return
-  if (!taskSuggestions.focused) return
-  if (taskSuggestions.searchTimer) clearTimeout(taskSuggestions.searchTimer)
-  taskSuggestions.searchTimer = setTimeout(() => {
-    searchSuggestions(0)
-  }, 1000)
-}
-
 function selectSuggestion(item: TaskSuggestionItemExt) {
   const url = String(item.shareurl || '').trim()
   if (!url) return
@@ -1339,14 +1313,6 @@ function isCloud139HashShareurl(shareurl: string) {
 function getShareurl(shareurl: string, dir?: { fid?: string; name?: string }) {
   const raw = String(shareurl || '').trim()
   const fid = String(dir?.fid || '').trim()
-  if (state.aggregate && detectDriveTypeByUrl(raw) === '115') {
-    const [head, fragment = ''] = raw.split('#', 2)
-    const password = fragment.match(/^[^&#\s/]+$/)?.[0]
-    const root = password && !/[?&]password=/.test(head)
-      ? `${head}${head.includes('?') ? '&' : '?'}password=${password}`
-      : head
-    return fid && fid !== '0' ? `${root}#/list/share/${fid}` : root
-  }
   if (isCloud139HashShareurl(raw)) {
     const [head, fragment = ''] = raw.split('#', 2)
     if (fragment) {
@@ -1588,6 +1554,8 @@ async function autoFillSavepath(runId: number) {
 }
 
 function syncState() {
+  templateSelection++
+  selectedTemplateId.value = null
   pendingSyncTasks.value = []
   pendingUidCounter = 0
   removedSyncTaskUids.value = []
@@ -1600,7 +1568,7 @@ function syncState() {
   ordinaryDestination = null
   const extra = props.task?.extra
   state.aggregate = extra?.aggregate === true
-  state.aggregate_auto_update_shareurl = !state.aggregate || extra?.auto_update_shareurl !== false
+  state.auto_update_shareurl = extra?.auto_update_shareurl ?? extra?.auto_update_115_shareurl ?? (state.aggregate || !props.task)
   state.quark_account_name = extra?.quark_account_name ?? ''
   state.quark_savepath = extra?.quark_savepath ?? ''
   state.aggregate_sync_uids = aggregateStages.map((_, index) => extra?.aggregate_sync_uids?.[index] || '')
@@ -1613,8 +1581,8 @@ function syncState() {
   aggregateAdvanced.value = false
   if (props.task) {
     state.taskname = props.task.taskname
-    shareAuto.lastResolved = String(props.task.shareurl || '').trim()
-    state.shareurl = props.task.shareurl
+    state.shareurl = state.aggregate && detectDriveTypeByUrl(props.task.shareurl) === '115' ? '' : props.task.shareurl
+    shareAuto.lastResolved = String(state.shareurl || '').trim()
     state.savepath = props.task.savepath
     state.account_choice = props.task.account_name ? String(props.task.account_name) : ''
     state.enabled = props.task.enabled
@@ -1641,16 +1609,11 @@ function syncState() {
     const storedYear = String((state.addition as any).filter_year ?? '').trim()
     ;(state.addition as any).filter_year = /^\d{4}$/.test(storedYear) ? storedYear : ''
     state.extra = clone(props.task.extra || {})
-    state.auto_update_shareurl =
-      detectDriveTypeByUrl(String(props.task.shareurl || '').trim())
-        ? Boolean((props.task.extra as any)?.auto_update_shareurl ?? (props.task.extra as any)?.auto_update_115_shareurl ?? true)
-        : false
   } else {
     state.taskname = String(props.presetTaskname || '').trim()
     state.shareurl = ''
     state.savepath = ''
     state.account_choice = ''
-    state.auto_update_shareurl = true
     state.enabled = true
     state.sync_task_uids = []
     state.pattern = ''
@@ -1727,10 +1690,13 @@ watch(
 watch(
   () => [props.modelValue, props.task, props.plugins, props.syncTasks] as const,
   async ([visible, task], previous) => {
-    if (!visible) return
+    if (!visible) {
+      if (previous?.[0]) resetSuggestions()
+      return
+    }
     if ((state.aggregate || task?.extra?.aggregate) && previous?.[0] && previous[1] === task) return
+    if (!previous?.[0]) templatesReady = Promise.allSettled([loadTemplateList(), refreshMagicRegex()])
     syncState()
-    refreshMagicRegex()
     try {
       const cfg = await fetchTMDBConfig()
       tmdbLink.configured = Boolean(cfg?.has_api_key)
@@ -1761,20 +1727,9 @@ watch(
         void fillFilterYearForLinkedTask(Number(state.tmdb_id))
       }
     }
-    if (props.autoDeepSuggest && !isEditing.value) {
-      nextTick(() => {
-        searchSuggestions(1)
-      })
-    }
   },
   { immediate: true, deep: true },
 )
-
-function triggerDeepSuggest() {
-  searchSuggestions(1)
-}
-
-defineExpose({ triggerDeepSuggest })
 
 async function refreshMagicRegex() {
   if (magicRegex.loading) return
@@ -1820,9 +1775,8 @@ function buildExtraPayload() {
   delete extra.aggregate_plan
   extra.runweek_mode = state.runweek_mode
   extra.runweek = state.runweek_mode === 'auto' ? [] : clone(state.runweek || [])
-  extra.auto_update_shareurl = state.aggregate
-    ? state.aggregate_auto_update_shareurl
-    : hasRenameRule.value && state.auto_update_shareurl
+  extra.auto_update_shareurl = state.auto_update_shareurl
+  delete extra.auto_update_115_shareurl
   if (state.aggregate) {
     extra.aggregate = true
     extra.quark_account_name = state.quark_account_name
@@ -1849,12 +1803,18 @@ function validateBeforeSubmit() {
   const missing: string[] = []
   if (!String(state.taskname || '').trim()) missing.push('任务名称')
   const shareurl = state.shareurl.trim()
-  if (!state.aggregate && !shareurl) missing.push('分享链接')
+  if (!shareurl && !state.auto_update_shareurl) {
+    ElMessage.warning('请填写分享链接或开启自动换链。')
+    return false
+  }
+  if (!state.aggregate && !shareurl && !mainAccounts.value.some((item) => item.name === state.account_choice)) {
+    missing.push('可用的网盘账号')
+  }
   if (!state.savepath.trim()) missing.push(state.aggregate ? '115 保存路径' : '保存路径（savepath）')
   if (state.aggregate) {
     if (!mainAccounts.value.some((item) => item.name === state.account_choice)) missing.push('可用的 115 账号')
-    if (!quarkAccounts.value.some((item) => item.name === state.quark_account_name)) missing.push('可用的夸克账号')
-    if (!state.quark_savepath.trim()) missing.push('夸克保存路径')
+    if (!resourceDrive.value) missing.push('可用的资源账号')
+    if (!state.quark_savepath.trim()) missing.push('资源盘保存路径')
   }
   if (missing.length) {
     ElMessageBox.alert(`请先填写：${missing.join('、')}`, '提示', {
@@ -1865,8 +1825,8 @@ function validateBeforeSubmit() {
   }
   if (state.aggregate) {
     const driveType = detectDriveTypeByUrl(shareurl)
-    if (shareurl && driveType !== '115' && driveType !== 'quark') {
-      ElMessage.warning('聚合追剧仅支持 115 或夸克分享链接，也可以留空自动搜索')
+    if (shareurl && driveType !== resourceDrive.value) {
+      ElMessage.warning('请填写所选资源网盘的分享链接')
       return false
     }
     if (legacyAggregate.value) {
@@ -1929,10 +1889,10 @@ async function saveTask() {
       return
     }
   }
-  if (!state.aggregate && !hasRenameRule.value) {
+  if (!state.aggregate && !state.auto_update_shareurl && !hasRenameRule.value) {
     try {
       await ElMessageBox.confirm(
-        '不设置重命名规则将无法显示当前进度且关闭连贯性检查和自动换链',
+        '未设置完整的重命名规则，任务可能无法识别进度或检查集数连贯性。',
         '提示',
         {
           confirmButtonText: '确认',
@@ -2147,19 +2107,15 @@ async function openSharePicker(overrideUrl?: string) {
   }
   if (state.aggregate) {
     const driveType = detectDriveTypeByUrl(url)
-    if (driveType !== '115' && driveType !== 'quark') {
-      return ElMessage.warning('聚合追剧仅支持 115 或夸克分享链接')
-    }
-    if (!saveAccount(driveType === 'quark' ? 'quark' : 'main')) {
-      return ElMessage.warning(`请先选择${driveType === 'quark' ? '夸克' : ' 115 '}账号`)
-    }
+    if (!resourceDrive.value) return ElMessage.warning('请先选择资源账号')
+    if (driveType !== resourceDrive.value) return ElMessage.warning('分享链接与所选资源网盘不匹配')
   }
   sharePicker.visible = true
   sharePicker.root_shareurl = getShareurl(url, { fid: '0' })
   sharePicker.shareurl = url
   sharePicker.sharerName = ''
   sharePicker.isPreferredSharer = false
-  sharePicker.yearFilterReason = ''
+  sharePicker.folderBlockReason = ''
   sharePicker.items = []
   const fid = extractShareFid(sharePicker.shareurl)
   sharePicker.stack = fid ? [{ name: '当前目录', pdir_fid: fid }] : []
@@ -2168,10 +2124,10 @@ async function openSharePicker(overrideUrl?: string) {
 
 async function refreshSharePicker(pdir_fid: string | null) {
   sharePicker.loading = true
-  sharePicker.yearFilterReason = ''
+  sharePicker.folderBlockReason = ''
   try {
     const isQuark = detectDriveTypeByUrl(sharePicker.shareurl) === 'quark'
-    const target = state.aggregate && isQuark ? 'quark' : 'main'
+    const target = state.aggregate ? 'quark' : 'main'
     const data = await previewShare({
       shareurl: sharePicker.shareurl,
       account_name: saveAccount(target),
@@ -2189,6 +2145,7 @@ async function refreshSharePicker(pdir_fid: string | null) {
       file_filter: state.addition?.file_filter || undefined,
       file_filter_mode: state.addition?.file_filter_mode || undefined,
       file_min_date: state.addition?.file_min_date || undefined,
+      filename_min_date: state.addition?.filename_min_date || undefined,
       dir_min_date: state.addition?.dir_min_date || undefined,
       folder_filter: state.addition?.folder_filter || undefined,
       folder_exclude: state.addition?.folder_exclude || undefined,
@@ -2204,7 +2161,7 @@ async function refreshSharePicker(pdir_fid: string | null) {
       task_uid: props.task?.task_uid || undefined,
     })
     sharePicker.pdir_fid = data.pdir_fid || null
-    sharePicker.yearFilterReason = String(data.year_filter_reason || '').trim()
+    sharePicker.folderBlockReason = String(data.year_filter_reason || data.folder_filter_reason || '').trim()
     sharePicker.items = data.items || []
     if (data.share_author_name && (!state.aggregate || isQuark)) {
       sharePicker.sharerName = data.share_author_name
@@ -2217,7 +2174,10 @@ async function refreshSharePicker(pdir_fid: string | null) {
 
 function enterShareDir(item: SharePreviewItem) {
   if (!item.is_dir) return
-  // Year-filtered directories must not be entered; the backend also blocks direct links.
+  if (item.filtered_by_folder) {
+    ElMessage.warning(item.filtered_by_folder)
+    return
+  }
   if (item.filtered_by_year) {
     ElMessage.warning('该文件夹年份与目标年份不符，已按年份过滤，无法进入')
     return
@@ -2241,9 +2201,8 @@ function onShareRowClick(row: SharePreviewItem) {
 }
 
 function pickShareFolderCurrent() {
-  // The opened directory itself is year-filtered, so its contents are not trustworthy.
-  if (sharePicker.yearFilterReason) {
-    ElMessage.warning(sharePicker.yearFilterReason)
+  if (sharePicker.folderBlockReason) {
+    ElMessage.warning(sharePicker.folderBlockReason)
     return
   }
   const current = sharePicker.stack.at(-1)
@@ -2325,75 +2284,6 @@ watch(
   },
 )
 
-async function autoResolveShareFolder(shareurl: string, runId: number) {
-  const input = String(shareurl || '').trim()
-  if (!input) return
-  if (!props.modelValue) return
-  if (runId !== shareAuto.runId) return
-
-  const account_name = state.account_choice || null
-  const root = getShareurl(input, { fid: '0' })
-  let current = input
-
-  const toTs = (v: any) => {
-    const n = Number(v)
-    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n
-    const t = Date.parse(String(v || ''))
-    return Number.isFinite(t) ? t : 0
-  }
-
-  const isVideoFile = (name: any) => {
-    const s = String(name || '').toLowerCase()
-    return /\.(mp4|mkv|mov|m4v|avi|mpeg|ts|flv|wmv|webm|cas)$/.test(s)
-  }
-
-  for (let depth = 0; depth < 12; depth += 1) {
-    if (!props.modelValue) return
-    if (runId !== shareAuto.runId) return
-    const data = await previewShare({
-      shareurl: current,
-      account_name,
-      max_items: 50,
-      year_filter_enabled: (state.addition as any)?.year_filter_enabled !== false,
-      filter_year: previewYearValue(),
-    })
-    if (!props.modelValue) return
-    if (runId !== shareAuto.runId) return
-    if (data.year_filter_reason) {
-      ElMessage.warning(data.year_filter_reason)
-      return
-    }
-    const items = (Array.isArray(data.items) ? data.items : []) as SharePreviewItem[]
-
-    const files = items.filter((x) => x && !x.is_dir && !x.filtered_by_year)
-    // Year-excluded directories are skipped so the auto-resolve never lands inside them.
-    const dirs = items.filter((x) => x && x.is_dir && !x.filtered_by_year)
-    if (files.some((f) => isVideoFile(f.name || f.file_name))) {
-      break
-    }
-
-    if (dirs.length === 1 && files.length === 0) {
-      const only = dirs[0]
-      current = getShareurl(root, { fid: only.fid, name: only.name })
-      continue
-    }
-
-    if (dirs.length > 1 && files.length === 0) {
-      const picked = [...dirs].sort((a, b) => toTs(b.updated_at) - toTs(a.updated_at))[0]
-      if (!picked) break
-      current = getShareurl(root, { fid: picked.fid, name: picked.name })
-      continue
-    }
-
-    break
-  }
-
-  if (current !== input) {
-    shareAuto.lastResolved = current
-    state.shareurl = current
-  }
-}
-
 watch(
   () => state.shareurl,
   (value) => {
@@ -2414,17 +2304,9 @@ watch(
     const runId = shareAuto.runId
     autoFill.runId = runId
     autoFill.loading = true
-    autoFill.text = '正在自动定位目录并填写保存路径...'
+    autoFill.text = '正在自动填写保存路径...'
     shareAuto.timer = setTimeout(async () => {
       try {
-        autoFill.text = '正在自动定位分享目录...'
-        await autoResolveShareFolder(url, runId)
-      } catch {
-        if (autoFill.runId === runId) autoFill.loading = false
-        return
-      }
-      try {
-        autoFill.text = '正在自动填写保存路径...'
         await autoFillSavepath(runId)
       } catch {
         if (autoFill.runId === runId) autoFill.loading = false
@@ -2450,42 +2332,33 @@ watch(
   },
 )
 
-watch(
-  () => state.taskname,
-  (value) => {
-    if (!props.modelValue) return
-    const q = sanitizeSuggestionQuery(value)
-    if (q.length < 2) {
-      taskSuggestions.items = []
-      return
-    }
-    // 必须选择账号后才自动搜索
-    if (!state.aggregate && !state.account_choice) {
-      taskSuggestions.items = []
-      return
-    }
-    scheduleLightSearch()
-  },
-)
-
-watch(
-  () => props.modelValue,
-  (visible) => {
-    if (!visible) {
-      resetSuggestions()
-    } else {
-      loadTemplateList()
-    }
-  },
-)
+watch(() => state.taskname, resetSuggestions)
 
 async function loadTemplateList() {
+  const request = ++templateLoad
+  templateDefaults = undefined
   try {
-    templateList.value = await fetchTaskTemplates()
+    const options = await fetchTaskTemplateOptions()
+    if (request !== templateLoad) return
+    templateList.value = options.templates
+    templateDefaults = options.defaults
   } catch {}
 }
 
+async function selectDefaultTemplate(id: number, detail: any, selection: number) {
+  if (!Array.isArray(detail?.genres) || !detail.genres.length) return
+  const category = categoryFromTmdb('tv', detail)
+  if (category !== '电视剧' && category !== '综艺') return
+  await templatesReady
+  if (selection !== templateSelection || !props.modelValue || state.tmdb_media_type !== 'tv' || Number(state.tmdb_id) !== id) return
+  const templateId = templateDefaults?.[category]
+  if (!templateId) return
+  selectedTemplateId.value = templateId
+  applyTemplate(templateId)
+}
+
 function applyTemplate(id: number | null) {
+  templateSelection++
   if (!id) return
   const template = templateList.value.find(t => t.id === id)
   if (!template) return
@@ -2611,7 +2484,7 @@ async function submitSaveTemplate() {
         <el-form-item label="聚合追剧">
           <el-switch v-model="state.aggregate" :disabled="aggregateLocked || (!canSyncWrite && !legacyAggregate)" active-text="开启" inactive-text="关闭" @change="changeAggregateMode(Boolean($event))" />
           <div v-if="state.aggregate" class="drawer-form__hint">
-            {{ aggregateLocked ? '任务执行中或等待重试，暂不能关闭聚合追剧。' : '同时搜索 115 和夸克。请先保存，再从追剧任务列表执行。' }}
+            {{ aggregateLocked ? '任务执行中或等待重试，暂不能关闭聚合追剧。' : '按 115 保存进度，只搜索所选资源盘。请先保存，再从追剧任务列表执行。' }}
           </div>
         </el-form-item>
         <el-form-item :label="state.aggregate ? '115 账号' : '使用账号'">
@@ -2620,36 +2493,39 @@ async function submitSaveTemplate() {
             <el-option v-for="item in mainAccounts" :key="item.id" :label="`${item.name}（${item.drive_type}）`" :value="item.name" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="state.aggregate" label="夸克账号">
-          <el-select v-model="state.quark_account_name" :disabled="aggregateLocked" style="width: 100%" placeholder="请选择夸克账号">
-            <el-option v-if="state.quark_account_name && !quarkAccounts.some((item) => item.name === state.quark_account_name)" :label="`${state.quark_account_name}（不可用）`" :value="state.quark_account_name" disabled />
-            <el-option v-for="item in quarkAccounts" :key="item.id" :label="item.name" :value="item.name" />
+        <el-form-item v-if="state.aggregate" label="资源账号">
+          <el-select v-model="state.quark_account_name" :disabled="drivePathsLocked" style="width: 100%" placeholder="请选择资源账号" @change="changeResourceAccount">
+            <el-option v-if="state.quark_account_name && !resourceDrive" :label="`${state.quark_account_name}（不可用）`" :value="state.quark_account_name" disabled />
+            <el-option v-for="item in resourceAccounts" :key="item.id" :label="`${item.name}（${item.drive_type}）`" :value="item.name" />
           </el-select>
+          <div v-if="resourceDrive && state.quark_account_name !== props.task?.extra.quark_account_name" class="drawer-form__hint">请核对下载来源是否指向该账号的 OpenList 挂载目录。</div>
         </el-form-item>
         <el-form-item label="任务名称">
           <el-input v-model="state.taskname" placeholder="例如：某电视剧" @focus="showSuggestions" @blur="hideSuggestionsLater">
             <template #append>
               <el-button
                 :disabled="sanitizeSuggestionQuery(state.taskname).length < 2"
-                :loading="taskSuggestions.loading && taskSuggestions.deep === 1"
+                :loading="taskSuggestions.loading"
                 @mousedown.prevent
-                @click="searchSuggestions(1)"
+                @click="searchSuggestions"
               >
-                深度搜索
+                搜索
               </el-button>
             </template>
           </el-input>
           <div v-if="taskSuggestions.visible" class="task-suggestions">
             <div class="task-suggestions__tip">
               <span v-if="taskSuggestions.verifying">正在检查链接有效性...</span>
+              <span v-else-if="taskSuggestions.receiving">正在获取更多资源…</span>
               <span v-else>
                 {{
                   taskSuggestions.notice
                     ? taskSuggestions.notice
-                    : taskSuggestions.items.length
+                    : taskSuggestions.items.length || taskSuggestions.filtered
                       ? '以下资源来自网络搜索，请自行辨识'
                       : '未搜索到资源'
                 }}
+                <template v-if="taskSuggestions.filtered">；已过滤 {{ taskSuggestions.filtered }} 条</template>
               </span>
             </div>
             <div
@@ -2664,7 +2540,6 @@ async function submitSaveTemplate() {
                 class="task-suggestions__time"
               >{{ item.datetime }}</span>
               <div class="task-suggestions__row">
-                <el-tag v-if="state.aggregate" size="small" effect="plain">{{ detectDriveTypeByUrl(item.shareurl) === '115' ? '115' : '夸克' }}</el-tag>
                 <span
                   v-if="item.share_author_name"
                   class="task-suggestions__author"
@@ -2704,10 +2579,10 @@ async function submitSaveTemplate() {
             <el-button size="small" type="danger" plain :disabled="!state.tmdb_id" @click="clearTmdbLink">解除关联</el-button>
           </div>
         </el-form-item>
-        <el-form-item :label="state.aggregate ? '分享链接（可留空）' : '分享链接'">
-          <el-input v-model="state.shareurl" :placeholder="state.aggregate ? '115 或夸克链接；留空时自动搜索' : 'https://...'">
+        <el-form-item :label="state.auto_update_shareurl ? '分享链接（可留空）' : '分享链接（必填）'">
+          <el-input v-model="state.shareurl" :placeholder="state.auto_update_shareurl ? '留空时自动搜索所选网盘' : '请填写分享链接或开启自动换链'">
             <template #append>
-              <el-button :disabled="!state.shareurl" @click="openSharePicker()">选择文件夹</el-button>
+              <el-button :disabled="!state.shareurl.trim()" @click="openSharePicker()">选择文件夹</el-button>
             </template>
           </el-input>
         </el-form-item>
@@ -2738,24 +2613,22 @@ async function submitSaveTemplate() {
           <el-date-picker v-model="state.addition.search_date_from" type="date" value-format="YYYY-MM-DD" placeholder="可选，早于此日期的结果将被过滤" style="width: 100%" clearable :editable="false" />
           <div class="drawer-form__hint">搜索结果发布时间早于此日期的将被过滤不显示</div>
         </el-form-item>
-        <el-form-item label="只看优选分享者">
+        <el-form-item v-if="!state.aggregate || resourceDrive === 'quark'" label="只看优选分享者">
           <el-switch v-model="state.addition.preferred_only" active-text="开启" inactive-text="关闭" />
-          <div class="drawer-form__hint">{{ state.aggregate ? '仅筛选夸克链接，不影响 115 结果。' : '开启后搜索结果只显示优选分享者的内容' }}</div>
+          <div class="drawer-form__hint">开启后搜索结果只显示优选分享者的内容</div>
         </el-form-item>
-        <el-form-item label="显示屏蔽分享者">
+        <el-form-item v-if="!state.aggregate || resourceDrive === 'quark'" label="显示屏蔽分享者">
           <el-switch v-model="state.addition.show_blocked" active-text="开启" inactive-text="关闭" />
-          <div class="drawer-form__hint">{{ state.aggregate ? '开启后搜索及执行可包含被屏蔽的夸克分享者；不影响 115。' : '开启后搜索结果和自动换链候选中会包含被屏蔽分享者的内容' }}</div>
+          <div class="drawer-form__hint">开启后搜索结果和自动换链候选中会包含被屏蔽分享者的内容</div>
         </el-form-item>
         <el-form-item label="自动换链">
-          <template v-if="state.aggregate">
-            <el-switch v-model="state.aggregate_auto_update_shareurl" active-text="开启" inactive-text="关闭" />
-            <div class="drawer-form__hint">仅控制是否把采用的链接写回任务，不影响自动搜索和转存。</div>
-          </template>
-          <template v-else>
-            <el-switch v-model="state.auto_update_shareurl" :disabled="!hasRenameRule" active-text="开启" inactive-text="关闭" />
-            <div class="drawer-form__hint">任务执行后如果当前进度小于最新进度会寻找拥有更高进度的链接替换转存</div>
-            <div v-if="!hasRenameRule" class="drawer-form__hint" style="color: var(--el-color-warning);">请先设置匹配表达式和替换表达式</div>
-          </template>
+          <el-switch v-model="state.auto_update_shareurl" active-text="开启" inactive-text="关闭" />
+          <div class="drawer-form__hint">
+            {{ state.auto_update_shareurl ? '优先使用已有链接，按需自动搜索并写回采用的链接。' : '仅使用填写的分享链接，关闭后不自动搜索。' }}
+          </div>
+          <div v-if="state.auto_update_shareurl && !state.aggregate && !hasRenameRule" class="drawer-form__hint">
+            未设置重命名规则时，自动换链需要文件名自带 S01E01 这样的季集号。
+          </div>
         </el-form-item>
       </div>
 
@@ -2789,7 +2662,7 @@ async function submitSaveTemplate() {
         </el-form-item>
         <el-form-item label="最小文件大小">
           <el-input v-model="state.addition.min_size" :placeholder="sizeExample" />
-          <div class="drawer-form__hint">{{ sizeHint }}预览按最大值筛选。</div>
+          <div class="drawer-form__hint">{{ sizeHint }}预览显示候选档位，实际转存遇到缺集即停。</div>
         </el-form-item>
         <el-form-item label="文件时间过滤">
           <el-date-picker v-model="state.addition.file_min_date" type="date" value-format="YYYY-MM-DD" placeholder="可选，早于此日期的文件将被跳过" style="width: 100%" clearable :editable="false" />
@@ -2799,6 +2672,10 @@ async function submitSaveTemplate() {
             <span style="margin-left: 8px; font-size: 13px; color: var(--el-text-color-regular)">自动更新文件时间过滤</span>
           </div>
           <div class="drawer-form__hint">转存到影视最新集数时，自动将该文件的修改时间写入上方日期，后续只接受更新的文件</div>
+        </el-form-item>
+        <el-form-item label="文件名日期过滤">
+          <el-date-picker v-model="state.addition.filename_min_date" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日期，留空不启用" style="width: 100%" clearable :editable="false" />
+          <div class="drawer-form__hint">仅识别文件名开头的四位年份日期，如 20261029、2026-10-29。早于所选日期时跳过，无法识别时保留。</div>
         </el-form-item>
         <el-form-item label="年份筛选">
           <el-switch v-model="state.addition.year_filter_enabled" active-text="开启" inactive-text="关闭" />
@@ -2838,11 +2715,11 @@ async function submitSaveTemplate() {
               <el-button @click="state.addition.folder_priority_mode = state.addition.folder_priority_mode === 'any' ? '' : 'any'">{{ state.addition.folder_priority_mode === 'any' ? '包含任意' : '包含所有' }}</el-button>
             </template>
           </el-input>
-          <div class="drawer-form__hint">匹配的文件夹将优先转存，未匹配则走默认逻辑</div>
+          <div class="drawer-form__hint">每个分享单独判断。有匹配时只用匹配目录及其子目录，即使为空也不回退。没有匹配时正常筛选。</div>
         </el-form-item>
         <el-form-item label="文件夹时间过滤">
           <el-date-picker v-model="state.addition.dir_min_date" type="date" value-format="YYYY-MM-DD" placeholder="可选，早于此日期的文件夹将被跳过" style="width: 100%" clearable :editable="false" />
-          <div class="drawer-form__hint">自动换链时跳过自身时间早于此日期的文件夹</div>
+          <div class="drawer-form__hint">早于此日期的文件夹只跳过本层文件，继续检查子目录</div>
         </el-form-item>
       </div>
 
@@ -2897,7 +2774,7 @@ async function submitSaveTemplate() {
           </el-input>
           <div class="drawer-form__hint">选择目录后点击"新建"可提前创建目录，便于关联同步任务时直接使用</div>
         </el-form-item>
-        <el-form-item v-if="state.aggregate" label="夸克保存路径">
+        <el-form-item v-if="state.aggregate" label="资源盘保存路径">
           <el-input v-model="state.quark_savepath" :disabled="drivePathsLocked" placeholder="/剧集/某电视剧">
             <template #append>
               <el-button :disabled="drivePathsLocked" style="margin-right: -4px" @click="openDrivePicker('quark')">选择</el-button>
@@ -3121,7 +2998,7 @@ async function submitSaveTemplate() {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="drivePicker.visible" :title="state.aggregate ? `选择${drivePicker.target === 'quark' ? '夸克' : ' 115 '}保存目录` : '选择保存目录'" :width="shareDialogWidth" :fullscreen="isMobile">
+    <el-dialog v-model="drivePicker.visible" :title="state.aggregate ? `选择${drivePicker.target === 'quark' ? '资源盘' : ' 115 '}保存目录` : '选择保存目录'" :width="shareDialogWidth" :fullscreen="isMobile">
       <div class="drawer-form__section" style="margin-bottom: 12px">
         <div class="drawer-form__switch-row">
           <el-button :loading="drivePicker.loading" @click="refreshDrivePicker">刷新</el-button>
@@ -3198,8 +3075,8 @@ async function submitSaveTemplate() {
           当前路径：/{{ sharePicker.stack.filter((x) => x.name !== '当前目录').map((x) => x.name).join('/') }}
         </div>
         <el-alert
-          v-if="sharePicker.yearFilterReason"
-          :title="sharePicker.yearFilterReason"
+          v-if="sharePicker.folderBlockReason"
+          :title="sharePicker.folderBlockReason"
           type="warning"
           :closable="false"
           show-icon
@@ -3230,13 +3107,14 @@ async function submitSaveTemplate() {
               <span v-if="row.rename_note" style="color: var(--el-color-warning)">（{{ row.rename_note }}）</span>
             </span>
             <span v-else-if="row.rename_note" style="color: var(--el-color-warning)">! {{ row.rename_note }}</span>
-            <span v-else-if="row.filtered_by_size" style="color: var(--el-color-danger)">× 大小小于阈值</span>
+            <span v-else-if="row.filtered_by_size" style="color: var(--el-color-danger)">× 低于最低档</span>
             <span v-else-if="row.filtered_by_keyword" style="color: var(--el-color-danger)">× 匹配过滤词</span>
             <span v-else-if="row.filtered_by_file_filter" style="color: var(--el-color-danger)">× 不包含筛选词</span>
             <span v-else-if="row.filtered_by_file_date" style="color: var(--el-color-danger)">× 早于文件时间过滤</span>
+            <span v-else-if="row.filtered_by_filename_date" style="color: var(--el-color-danger)">× 文件名日期早于设定日期</span>
             <span v-else-if="row.filtered_by_folder" style="color: var(--el-color-danger)">× {{ row.filtered_by_folder }}</span>
             <span v-else-if="row.filtered_by_search" style="color: var(--el-color-danger)">× 不匹配筛选规则</span>
-            <span v-else-if="row.dir && row.priority_match" style="color: var(--el-color-warning)">优先</span>
+            <span v-else-if="row.dir && row.priority_match" style="color: var(--el-color-warning)">已锁定优先目录</span>
             <span v-else-if="row.dir"></span>
             <span v-else style="color: var(--el-color-warning)">未生成重命名结果</span>
           </template>

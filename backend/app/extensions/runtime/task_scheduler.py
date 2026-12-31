@@ -14,6 +14,8 @@ from sqlalchemy.exc import OperationalError
 from app.core.settings import settings
 from app.db.session import SessionLocal
 from app.models.task import Task
+from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+from app.services.drama_update_progress import load_aired_progress
 from app.services.notifications.sender import send_runtime
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE, build_task_section
 from app.services.task_scheduler import get_or_create_task_scheduler_setting
@@ -222,7 +224,7 @@ class TaskSchedulerManager:
 
 
 def run_drama_tasks() -> None:
-    task_ids: list[int] = []
+    pending = []
     task_payloads: list[dict[str, Any]] = []
     with SessionLocal() as db:
         try:
@@ -232,15 +234,35 @@ def run_drama_tasks() -> None:
             db.commit()
         except Exception:
             db.rollback()
-        rows = (
-            db.execute(select(Task.id, Task.task_uid, Task.account_name, Task.shareurl).where(Task.enabled.is_(True), Task.task_type == "drama").order_by(Task.id.asc()))
-            .all()
-        )
-        for tid, uid, account_name, shareurl in rows:
-            if tid is None:
-                continue
-            task_ids.append(int(tid))
-            task_payloads.append({"task_uid": uid, "account_name": account_name, "shareurl": shareurl})
+        rows = db.execute(
+            select(Task.id, Task.task_uid, Task.account_name, Task.shareurl, Task.task_type,
+                   Task.tmdb_media_type, Task.tmdb_id, Task.extra_json,
+                   TaskSavepathSnapshot.saved_latest_season, TaskSavepathSnapshot.saved_latest_episode)
+            .outerjoin(TaskSavepathSnapshot, TaskSavepathSnapshot.task_uid == Task.task_uid)
+            .where(Task.enabled.is_(True), Task.task_type == "drama").order_by(Task.id.asc())
+        ).all()
+        # Use the same local payloads as the task list, without triggering a TMDB refresh.
+        from app.api.routes.tasks import _load_tmdb_payload_map
+
+        try:
+            cached = _load_tmdb_payload_map(db, rows)
+        except Exception:
+            logger.warning('无法读取追剧进度，按原计划执行', exc_info=True)
+            cached = {}
+        for row in rows:
+            progress = load_aired_progress(db, row, cached=cached)
+            if row.saved_latest_season and row.saved_latest_episode:
+                try:
+                    extra = json.loads(row.extra_json or '{}')
+                    saved = (int(row.saved_latest_season), int(row.saved_latest_episode))
+                    # The drive may already be current while the previous batch still needs library sync.
+                    if (isinstance(extra, dict) and '_aggregate_pending' not in extra
+                            and min(saved) > 0 and progress.reached(*saved)):
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            pending.append((int(row.id), progress))
+            task_payloads.append({"task_uid": row.task_uid, "account_name": row.account_name, "shareurl": row.shareurl})
 
     account_manager = None
     if task_payloads:
@@ -256,7 +278,7 @@ def run_drama_tasks() -> None:
     success_task_uids: list[str] = []
     plugin_candidates: list[object] = []
 
-    for task_id in task_ids:
+    for task_id, progress in pending:
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             with SessionLocal() as db:
@@ -267,6 +289,7 @@ def run_drama_tasks() -> None:
                     executor = TaskExecutor(db)
                     for execution in executor.iter_runs(
                         task,
+                        progress=progress,
                         account_manager=account_manager,
                         init_account_for_task=False,
                         defer_plugins=True,
