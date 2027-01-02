@@ -16,6 +16,12 @@
 
 ### 界面预览
 
+#### 电脑端 · 日间模式
+
+![电脑端 · 日间模式](assets/images/desktop-light.png)
+
+#### 电脑端 · 夜间模式
+
 ![电脑端 · 夜间模式](assets/images/desktop-dark.png)
 
 | 手机端 · 日间模式 | 手机端 · 夜间模式 |
