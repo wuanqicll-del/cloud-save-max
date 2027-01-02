@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import statistics
 import time
-from typing import Any
 
 import httpx
 

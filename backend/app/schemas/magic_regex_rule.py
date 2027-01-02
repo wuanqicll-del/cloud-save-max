@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 
 class MagicRegexRuleUpsertIn(BaseModel):
@@ -25,20 +25,3 @@ class MagicRegexRuleItemOut(BaseModel):
 class MagicRegexRuleListOut(BaseModel):
     rules: list[MagicRegexRuleItemOut] = []
     variables: dict[str, str] = Field(default_factory=dict)
-
-
-def validate_magic_regex_key(value: str) -> str:
-    value = str(value or "").strip()
-    if not value.startswith("$"):
-        raise ValueError("key 必须以 $ 开头")
-    if " " in value:
-        raise ValueError("key 不能包含空格")
-    if len(value) > 64:
-        raise ValueError("key 长度不能超过 64")
-    return value
-
-
-class MagicRegexRuleCreateIn(MagicRegexRuleUpsertIn):
-    key: str = Field(min_length=1, max_length=64)
-
-    _validate_key = field_validator("key")(validate_magic_regex_key)

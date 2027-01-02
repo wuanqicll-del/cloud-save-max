@@ -401,8 +401,6 @@ class UCAdapter(BaseCloudDriveAdapter):
 
                 # 任务完成
                 if task_status == 2:
-                    if retry_index > 0:
-                        pass
                     break
 
                 # 任务失败
@@ -412,9 +410,6 @@ class UCAdapter(BaseCloudDriveAdapter):
                     return result
 
                 # 任务进行中
-                if retry_index == 0:
-                    task_title = result.get("data", {}).get("task_title", "任务")
-
                 retry_index += 1
                 time.sleep(0.5)
 

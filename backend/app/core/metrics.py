@@ -15,7 +15,6 @@ class Metric:
 
 class MetricsStore:
     def __init__(self, sample_size: int = 512):
-        self._sample_size = sample_size
         self._by_key: dict[str, Metric] = defaultdict(lambda: Metric(samples=deque(maxlen=sample_size)))
 
     def record(self, key: str, elapsed_ms: float) -> None:

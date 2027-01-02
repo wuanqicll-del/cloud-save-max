@@ -22,13 +22,6 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
-def validate_password_strength(password: str) -> None:
-    if len(password) < 8:
-        raise ValueError("密码至少8位")
-    if not any(not c.isalnum() for c in password):
-        raise ValueError("密码需包含特殊字符")
-
-
 def create_access_token(subject: str, permissions: list[str]) -> str:
     now = datetime.now()
     expire = now + timedelta(seconds=settings.access_token_expires_seconds)

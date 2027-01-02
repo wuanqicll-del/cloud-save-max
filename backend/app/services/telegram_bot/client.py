@@ -103,9 +103,6 @@ class TelegramBotClient:
         result = self._request("POST", "editMessageText", json_body=payload, timeout=30)
         return result.get("result") or {}
 
-    def delete_message(self, *, chat_id: int, message_id: int) -> None:
-        self._request("POST", "deleteMessage", json_body={"chat_id": chat_id, "message_id": message_id}, timeout=20)
-
     def send_photo(
         self,
         *,

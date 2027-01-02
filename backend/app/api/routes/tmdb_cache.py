@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from zoneinfo import ZoneInfo
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
 from app.models.tmdb_media_cache import TMDBMediaCache
+from app.schemas.cache_management import cache_display_time
 from app.schemas.tmdb_cache import (
     TMDBCacheDeleteOut,
     TMDBCacheItemOut,
@@ -29,7 +27,7 @@ from app.schemas.tmdb_cache import (
     TMDBCacheStatusOut,
 )
 from app.services import audit
-from app.services.tmdb_cache import (
+from app.services.tmdb.cache import (
     delete_cache_item,
     get_tmdb_detail_cached,
     list_cache,
@@ -39,23 +37,12 @@ from app.services.tmdb_cache import (
     set_ttl_seconds,
     trigger_refresh_async,
 )
-from app.services.tmdb_cache_scheduler import get_or_create_tmdb_cache_scheduler_setting, update_tmdb_cache_scheduler_setting
-from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
+from app.services.tmdb.schedule import get_or_create_tmdb_cache_scheduler_setting, update_tmdb_cache_scheduler_setting
+from app.services.tmdb.settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
 
 
 router = APIRouter()
-
-
-_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def _as_display_tz(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(_DISPLAY_TZ)
 
 
 def _status_out(*, configured: bool, mt: str, tid: int, row: TMDBMediaCache | None) -> TMDBCacheStatusOut:
@@ -72,11 +59,11 @@ def _status_out(*, configured: bool, mt: str, tid: int, row: TMDBMediaCache | No
         original_title=row.original_title,
         year=row.year,
         status=row.status,
-        fetched_at=_as_display_tz(row.fetched_at),
-        expires_at=_as_display_tz(row.expires_at),
-        last_accessed_at=_as_display_tz(row.last_accessed_at),
+        fetched_at=cache_display_time(row.fetched_at),
+        expires_at=cache_display_time(row.expires_at),
+        last_accessed_at=cache_display_time(row.last_accessed_at),
         refresh_in_progress=bool(row.refresh_in_progress),
-        refresh_started_at=_as_display_tz(row.refresh_started_at),
+        refresh_started_at=cache_display_time(row.refresh_started_at),
         fail_count=int(row.fail_count or 0),
         last_error=row.last_error,
     )
@@ -215,9 +202,9 @@ def get_tmdb_cache_list(
             original_title=r.original_title,
             year=r.year,
             status=r.status,
-            fetched_at=_as_display_tz(r.fetched_at),
-            expires_at=_as_display_tz(r.expires_at),
-            last_accessed_at=_as_display_tz(r.last_accessed_at),
+            fetched_at=cache_display_time(r.fetched_at),
+            expires_at=cache_display_time(r.expires_at),
+            last_accessed_at=cache_display_time(r.last_accessed_at),
             refresh_in_progress=bool(r.refresh_in_progress),
             fail_count=int(r.fail_count or 0),
             last_error=r.last_error,
@@ -446,9 +433,7 @@ def patch_tmdb_cache_scheduler_setting(
         user_agent=request.headers.get("user-agent"),
         success=True,
     )
-    db.commit()
-    db.refresh(setting)
-    task_scheduler_manager.reload()
+    task_scheduler_manager.commit_setting(db, setting)
     return _scheduler_out(setting)
 
 

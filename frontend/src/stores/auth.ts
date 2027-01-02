@@ -1,9 +1,9 @@
 import { defineStore } from 'pinia'
 import type { RouteRecordRaw } from 'vue-router'
 
-import { loginApi, logoutApi, meApi, refreshApi } from '@/api/auth'
+import { loginApi, logoutApi, meApi, refreshApi } from '@/features/auth/api'
 import { appRoutes } from '@/router/routes'
-import type { LoginResponse, MeResponse } from '@/types/auth'
+import type { LoginResponse, MeResponse } from '@/features/auth/api'
 
 function filterRoutesByPermissions(routes: RouteRecordRaw[], permissions: string[]): RouteRecordRaw[] {
   return routes

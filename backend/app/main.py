@@ -20,8 +20,8 @@ from app.db.session import SessionLocal
 from app.extensions.runtime.telegram_bot_manager import telegram_bot_manager
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
 from app.middlewares.timing import TimingMiddleware
-from app.services.proxy_image_cache import ensure_dir, resolve_proxy_image_cache_dir
-from app.services.sync_execution_recovery import abort_running_sync_executions_on_startup, release_all_sync_task_locks_on_startup
+from app.services.proxy_image_cache import ensure_dir, proxy_image_config
+from app.services.sync.recovery import abort_running_sync_executions_on_startup, release_all_sync_task_locks_on_startup
 from app.services.setup import ensure_permissions_and_roles
 
 
@@ -40,8 +40,7 @@ def _ensure_sqlite_dir() -> None:
 
 
 def _ensure_proxy_image_cache_dir() -> None:
-    path = resolve_proxy_image_cache_dir(database_url=settings.database_url, explicit_dir=settings.media_proxy_image_cache_dir)
-    ensure_dir(path)
+    ensure_dir(proxy_image_config().cache_dir)
 
 
 def _run_db_migrations_if_needed() -> None:
@@ -71,7 +70,7 @@ def create_app() -> FastAPI:
                 ensure_permissions_and_roles(db)
                 abort_running_sync_executions_on_startup(db)
                 release_all_sync_task_locks_on_startup(db)
-                from app.services.aggregate_sync import recover_interrupted
+                from app.services.aggregate.sync import recover_interrupted
                 recover_interrupted(db)
                 db.commit()
         except Exception as e:

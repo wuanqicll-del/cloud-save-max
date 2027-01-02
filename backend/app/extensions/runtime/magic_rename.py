@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
-from natsort import natsorted
+from app.services.drama.numbering import chinese_number, standard_episode
 
 
 TV_PATTERN = r"^.*\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mpg|mpeg|3gp|cas|zip)$"
@@ -30,14 +30,10 @@ _TV_RANGE = re.compile(r"(?:e(?:p)?\d{1,4}|第\s*\d{1,4}集?)\s*[-~至+]\s*(?:s\
 def _tv_number(raw: str) -> int | None:
     if raw.isdigit():
         return int(raw)
-    from app.services.tmdb_rename import _cn_number
-
-    return _cn_number(raw.replace("〇", "零"))
+    return chinese_number(raw.replace("〇", "零"))
 
 
 def _tv_numbers(file_name: str) -> tuple[int, int] | None:
-    from app.services.drama_share_consecutive import standard_episode
-
     stem = os.path.splitext(file_name)[0]
     if _TV_RANGE.search(stem):
         return None
@@ -114,7 +110,6 @@ class MagicRename:
         ],
         "{PART}": [r"(?<=[集期话部篇第])[上中下一二三四五六七八九十]", r"[上中下一二三四五六七八九十]"],
         "{VER}": [r"[\u4e00-\u9fa5]+版"],
-        "{I}": "",
         "{E0}": [
             r"(?<=[Ss]\d\d[Ee])\d{1,3}",
             r"(?<=[Ee])\d{1,3}",
@@ -137,52 +132,13 @@ class MagicRename:
         ],
     }
 
-    priority_list = [
-        "更新",
-        "超前点映",
-        "抢先看",
-        "加更",
-        "精编版",
-        "纯享",
-        "未播",
-        "彩蛋",
-        "花絮",
-        "番外",
-        "幕后",
-        "特辑",
-        "预告",
-        "合集",
-        "特别篇",
-        "先导片",
-        "大结局",
-        "结局",
-        "完结",
-        "上",
-        "中",
-        "下",
-        "一",
-        "二",
-        "三",
-        "四",
-        "五",
-        "六",
-        "七",
-        "八",
-        "九",
-        "十",
-        "百",
-        "千",
-        "万",
-    ]
-
     def __init__(self, magic_regex: dict[str, dict[str, str]] | None = None, magic_variable: dict[str, Any] | None = None):
         if magic_regex:
             self.magic_regex = dict(self.magic_regex)
             self.magic_regex.update(magic_regex)
+        self.magic_variable = dict(self.magic_variable)
         if magic_variable:
-            self.magic_variable = dict(self.magic_variable)
             self.magic_variable.update(magic_variable)
-        self.dir_filename_dict: dict[int, str] = {}
         self._compiled_cache: dict[str, re.Pattern[str]] = {}
         self._last_prep_key: tuple[str | None, str] | None = None
         self._last_compiled_pattern: re.Pattern[str] | None = None
@@ -211,8 +167,6 @@ class MagicRename:
         relevant: list[tuple[str, str, list[re.Pattern[str]] | None]] = []
         for key, p_list in self.magic_variable.items():
             if key not in replace:
-                continue
-            if key == "{I}":
                 continue
             if key == "{TASKNAME}":
                 relevant.append(("taskname", key, None))
@@ -249,9 +203,7 @@ class MagicRename:
             if raw.isdigit():
                 issue = int(raw)
             else:
-                from app.services.tmdb_rename import _cn_number
-
-                issue = _cn_number(raw)
+                issue = chinese_number(raw)
             if not issue:
                 return ""
             replace = replace.replace("{E0}", f"{issue:02d}").replace("{E}", str(issue))
@@ -310,96 +262,3 @@ class MagicRename:
             self._last_prep = self._prepare_sub(replace)
             self._last_prep_key = cache_key
         return self._sub_single(self._last_compiled_pattern, replace, self._last_prep or [], file_name)
-
-    def _custom_sort_key(self, name: str) -> str:
-        value = name
-        for i, keyword in enumerate(self.priority_list):
-            if keyword in value:
-                value = value.replace(keyword, f"_{i:02d}_")
-        return value
-
-    def set_dir_file_list(self, file_list: list[dict[str, Any]], replace: str, start_index: int = 1) -> None:
-        self.dir_filename_dict = {}
-        filename_list = [f["file_name"] for f in file_list if not f.get("dir")]
-        filename_list.sort()
-        if not filename_list:
-            return
-
-        compiled_i_pattern = self._get_compiled(r"\{I+\}")
-        match = compiled_i_pattern.search(replace)
-        if not match:
-            return
-        magic_i = match.group()
-        pattern_i = r"\d" * magic_i.count("I")
-
-        pattern = replace.replace(magic_i, "🔢")
-        for key in list(self.magic_variable.keys()):
-            if key in pattern:
-                pattern = pattern.replace(key, "🔣")
-        compiled_backref = self._get_compiled(r"\\[0-9]+")
-        pattern = compiled_backref.sub("🔣", pattern)
-        pattern = f"({re.escape(pattern).replace('🔣', '.*?').replace('🔢', f')({pattern_i})(')})"
-        compiled_dir_pattern = re.compile(pattern, re.IGNORECASE)
-
-        last_match = compiled_dir_pattern.match(filename_list[-1])
-        if last_match:
-            self.magic_variable["{I}"] = int(last_match.group(2))
-
-        for filename in filename_list:
-            m = compiled_dir_pattern.match(filename)
-            if not m:
-                continue
-            self.dir_filename_dict[int(m.group(2))] = m.group(1) + magic_i + m.group(3)
-
-        if not self.dir_filename_dict:
-            self.magic_variable["{I}"] = start_index - 1
-
-    def sort_file_list(self, file_list: list[dict[str, Any]], dir_filename_dict: dict[int, str] | None = None, start_index: int = 1) -> None:
-        filename_list = [f"{f['file_name_re']}_{f['updated_at']}" for f in file_list if f.get("file_name_re") and not f.get("dir")]
-        dir_filename_dict = dir_filename_dict or self.dir_filename_dict
-        filename_list = list(set(filename_list) | set(dir_filename_dict.values()))
-        filename_list = natsorted(filename_list, key=self._custom_sort_key)
-
-        name_to_sorted_idx = {name: idx for idx, name in enumerate(filename_list)}
-        dir_values_set = set(dir_filename_dict.values())
-
-        filename_index: dict[str, int] = {}
-        for name in filename_list:
-            if name in dir_values_set:
-                continue
-            i = name_to_sorted_idx[name] + start_index
-            while i in dir_filename_dict:
-                i += 1
-            dir_filename_dict[i] = name
-            filename_index[name] = i
-
-        compiled_i_pattern = self._get_compiled(r"\{I+\}")
-        for file in file_list:
-            if not file.get("file_name_re"):
-                continue
-            m = compiled_i_pattern.search(file["file_name_re"])
-            if not m:
-                continue
-            key = f"{file['file_name_re']}_{file.get('updated_at')}"
-            i = filename_index.get(key, 0)
-            if not i:
-                continue
-            file["file_name_re"] = compiled_i_pattern.sub(str(i).zfill(m.group().count("I")), file["file_name_re"])
-
-    def is_exists(self, filename: str, filename_list: list[str], ignore_ext: bool = False) -> str | None:
-        if ignore_ext:
-            filename = os.path.splitext(filename)[0]
-            filename_list = [os.path.splitext(f)[0] for f in filename_list]
-
-        compiled_i_pattern = self._get_compiled(r"\{I+\}")
-        m = compiled_i_pattern.search(filename)
-        if m:
-            magic_i = m.group()
-            pattern_i = r"\d" * magic_i.count("I")
-            pattern = re.escape(filename).replace(re.escape(magic_i), pattern_i)
-            compiled_exist = re.compile(pattern, re.IGNORECASE)
-            for fn in filename_list:
-                if compiled_exist.match(fn):
-                    return fn
-            return None
-        return filename if filename in filename_list else None

@@ -24,7 +24,7 @@ class TelegramSessionData:
     last_message_id: int | None
 
 
-def _loads(value: str | None) -> dict[str, Any]:
+def load_json_object(value: str | None) -> dict[str, Any]:
     if not value:
         return {}
     try:
@@ -98,7 +98,7 @@ def load_session_data(db: Session, *, chat_id: int, user_id: int) -> TelegramSes
         user_id=int(row.user_id),
         scene=str(row.scene or "home"),
         step=str(row.step or "idle"),
-        context=_loads(row.context_json),
+        context=load_json_object(row.context_json),
         last_message_id=int(row.last_message_id) if row.last_message_id is not None else None,
     )
 

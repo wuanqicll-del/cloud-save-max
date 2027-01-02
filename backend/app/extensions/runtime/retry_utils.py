@@ -91,19 +91,6 @@ def _extract_status(payload: Any) -> int | None:
     return None
 
 
-def _extract_code(payload: Any) -> int | None:
-    if not isinstance(payload, dict):
-        return None
-    for key in ("code", "errno", "error_code"):
-        v = payload.get(key)
-        try:
-            if v is not None:
-                return int(v)
-        except Exception:
-            pass
-    return None
-
-
 def is_transient_error(exc: Exception | None = None, payload: Any | None = None) -> bool:
     status = _extract_status(payload)
     if status in (408, 425, 429, 500, 502, 503, 504):

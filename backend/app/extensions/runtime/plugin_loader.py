@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.plugin_config import PluginConfig
 from app.models.plugin_definition import PluginDefinition
+from app.services.plugins.catalog import sync_definitions
 
 
 @dataclass(slots=True)
@@ -28,9 +28,8 @@ class PluginDescriptor:
     plugin_class: type | None
 
 
-class PluginLoader:
-    def __init__(self) -> None:
-        self.plugins_dir = Path(__file__).resolve().parents[1] / 'plugins'
+class _PluginDiscovery:
+    plugins_dir: Path
 
     def _priority_modules(self) -> list[str]:
         priority_path = self.plugins_dir / '_priority.json'
@@ -53,48 +52,20 @@ class PluginLoader:
             elif path.suffix == f'.{sys_ext}':
                 pairs.append((path.stem, 'so'))
         priority = self._priority_modules()
-        ordered = sorted(pairs, key=lambda item: (priority.index(item[0]) if item[0] in priority else len(priority) + 1, item[0]))
-        return ordered
+        ranks = {}
+        for rank, name in enumerate(priority):
+            ranks.setdefault(name, rank)
+        return sorted(pairs, key=lambda item: (ranks.get(item[0], len(priority)), item[0]))
 
-    def discover(self) -> list[PluginDescriptor]:
-        items: list[PluginDescriptor] = []
-        for module_name, source_type in self._discover_module_names():
-            try:
-                module = importlib.import_module(f'app.extensions.plugins.{module_name}')
-            except Exception:
-                continue
-            class_name = module_name.capitalize()
-            plugin_class = getattr(module, class_name, None)
-            if plugin_class is None:
-                continue
-            default_config = getattr(plugin_class, 'default_config', {}) or {}
-            default_task_config = getattr(plugin_class, 'default_task_config', {}) or {}
-            config_comments = self._extract_dict_comments(getattr(module, '__file__', None), 'default_config')
-            task_comments = self._extract_dict_comments(getattr(module, '__file__', None), 'default_task_config')
-            plugin_key = getattr(plugin_class, 'plugin_name', None) or module_name
-            version = getattr(plugin_class, 'plugin_version', None)
-            items.append(
-                PluginDescriptor(
-                    plugin_key=str(plugin_key),
-                    module_name=module_name,
-                    source_type=source_type,
-                    version=version,
-                    default_config=dict(default_config),
-                    default_task_config=dict(default_task_config),
-                    config_fields=self._build_field_descriptors(default_config, config_comments),
-                    task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
-                    plugin_class=plugin_class,
-                )
-            )
-        return items
-
-    def _extract_dict_comments(self, module_file: str | None, variable_name: str) -> dict[str, str]:
+    @staticmethod
+    def _module_lines(module_file: str | None) -> list[str]:
         if not module_file or not str(module_file).endswith('.py'):
-            return {}
+            return []
         path = Path(module_file)
-        if not path.exists():
-            return {}
-        lines = path.read_text(encoding='utf-8').splitlines()
+        return path.read_text(encoding='utf-8').splitlines() if path.exists() else []
+
+    @staticmethod
+    def _extract_dict_comments(lines: list[str], variable_name: str) -> dict[str, str]:
         start = None
         brace_balance = 0
         result: dict[str, str] = {}
@@ -116,6 +87,63 @@ class PluginLoader:
             if brace_balance <= 0:
                 break
         return result
+
+    @staticmethod
+    def _infer_input_type(key: str, value: Any) -> str:
+        key_lower = str(key).lower()
+        if isinstance(value, bool):
+            return 'switch'
+        if isinstance(value, int):
+            return 'number'
+        if any(token in key_lower for token in ('cookie', 'json', 'headers', 'token', 'password')):
+            return 'textarea'
+        return 'text'
+
+    @staticmethod
+    def _is_secret_field(key: str) -> bool:
+        key_lower = str(key).lower()
+        return any(token in key_lower for token in ('cookie', 'token', 'password', 'secret'))
+
+    def _discover(self, package: str, descriptor):
+        items = []
+        for module_name, source_type in self._discover_module_names():
+            try:
+                module = importlib.import_module(f'{package}.{module_name}')
+            except Exception:
+                continue
+            class_name = module_name.capitalize()
+            plugin_class = getattr(module, class_name, None)
+            if plugin_class is None:
+                continue
+            default_config = getattr(plugin_class, 'default_config', {}) or {}
+            default_task_config = getattr(plugin_class, 'default_task_config', {}) or {}
+            lines = self._module_lines(getattr(module, '__file__', None))
+            config_comments = self._extract_dict_comments(lines, 'default_config')
+            task_comments = self._extract_dict_comments(lines, 'default_task_config')
+            plugin_key = getattr(plugin_class, 'plugin_name', None) or module_name
+            version = getattr(plugin_class, 'plugin_version', None)
+            items.append(
+                descriptor(
+                    plugin_key=str(plugin_key),
+                    module_name=module_name,
+                    source_type=source_type,
+                    version=version,
+                    default_config=dict(default_config),
+                    default_task_config=dict(default_task_config),
+                    config_fields=self._build_field_descriptors(default_config, config_comments),
+                    task_config_fields=self._build_field_descriptors(default_task_config, task_comments),
+                    plugin_class=plugin_class,
+                )
+            )
+        return items
+
+
+class PluginLoader(_PluginDiscovery):
+    def __init__(self) -> None:
+        self.plugins_dir = Path(__file__).resolve().parents[1] / 'plugins'
+
+    def discover(self) -> list[PluginDescriptor]:
+        return self._discover('app.extensions.plugins', PluginDescriptor)
 
     def _build_field_descriptors(
         self,
@@ -148,73 +176,6 @@ class PluginLoader:
             )
         return items
 
-    @staticmethod
-    def _infer_input_type(key: str, value: Any) -> str:
-        key_lower = str(key).lower()
-        if isinstance(value, bool):
-            return 'switch'
-        if isinstance(value, int) and not isinstance(value, bool):
-            return 'number'
-        if any(token in key_lower for token in ('cookie', 'json', 'headers', 'token', 'password')):
-            return 'textarea'
-        return 'text'
-
-    @staticmethod
-    def _is_secret_field(key: str) -> bool:
-        key_lower = str(key).lower()
-        return any(token in key_lower for token in ('cookie', 'token', 'password', 'secret'))
-
 
 def sync_plugin_definitions(db: Session) -> list[PluginDefinition]:
-    loader = PluginLoader()
-    descriptors = loader.discover()
-    existing = {
-        item.plugin_key: item
-        for item in db.execute(select(PluginDefinition)).scalars().all()
-    }
-    seen: set[str] = set()
-    for order, descriptor in enumerate(descriptors, start=1):
-        seen.add(descriptor.plugin_key)
-        definition = existing.get(descriptor.plugin_key)
-        if definition is None:
-            definition = PluginDefinition(
-                plugin_key=descriptor.plugin_key,
-                module_name=descriptor.module_name,
-                source_type=descriptor.source_type,
-                version=descriptor.version,
-                installed=True,
-            )
-            db.add(definition)
-            db.flush()
-        else:
-            definition.module_name = descriptor.module_name
-            definition.source_type = descriptor.source_type
-            definition.version = descriptor.version
-            definition.installed = True
-
-        if definition.config is None:
-            db.add(
-                PluginConfig(
-                    plugin_definition_id=definition.id,
-                    enabled=True,
-                    priority=order,
-                    config_json=json.dumps(descriptor.default_config, ensure_ascii=False),
-                    default_task_config_json=json.dumps(descriptor.default_task_config, ensure_ascii=False),
-                    runtime_status='discovered',
-                )
-            )
-        else:
-            if not definition.config.config_json:
-                definition.config.config_json = json.dumps(descriptor.default_config, ensure_ascii=False)
-            definition.config.default_task_config_json = json.dumps(descriptor.default_task_config, ensure_ascii=False)
-            if not definition.config.priority:
-                definition.config.priority = order
-
-    for key, definition in existing.items():
-        if key not in seen:
-            definition.installed = False
-            if definition.config is not None and definition.config.runtime_status != 'error':
-                definition.config.runtime_status = 'missing'
-
-    db.flush()
-    return db.execute(select(PluginDefinition).order_by(PluginDefinition.plugin_key)).scalars().all()
+    return sync_definitions(db, PluginLoader().discover(), PluginDefinition, PluginConfig)

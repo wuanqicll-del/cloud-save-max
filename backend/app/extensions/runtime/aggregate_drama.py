@@ -9,13 +9,15 @@ from sqlalchemy import select
 from treelib import Tree
 
 from app.extensions.runtime.account_manager import DatabaseAccountManager
+from app.extensions.runtime.task_executor.preparation import task_to_dict
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.plugins.auto_unarchive import Auto_unarchive
 from app.models.plugin_definition import PluginDefinition
 from app.models.task_execution import TaskExecution
-from app.services import aggregate_sync
-from app.services.drama_share_autoupdate import auto_update_enabled
-from app.services.task_savepath_snapshot import _resolve_dir_fid, fetch_savepath_files
+from app.services.aggregate import sync as aggregate_sync
+from app.services.aggregate.history import start_sync_history
+from app.services.drama.autoupdate import auto_update_enabled
+from app.services.drama.snapshots import resolve_dir_fid, fetch_savepath_files
 
 
 class _Batch:
@@ -95,7 +97,8 @@ class _Batch:
     def record_plan(self, plan):
         # A restart between the cloud write and its acknowledgement must not lose this batch.
         self.state['transfer_goal'] = self.goal
-        self.state['intent'] = {'drive': self.drive, 'names': [item.target_name for item in plan]}
+        self.state['intent'] = {'drive': self.drive, 'names': [item.target_name for item in plan],
+                                'sizes': {item.target_name: item.size for item in plan if item.size}}
         if self.goal and self.goal['next'] + len(plan) - 1 == self.goal['last']:
             # Keep the original share date when a partial retry reuses the staged final episode.
             last = plan[-1]
@@ -118,12 +121,11 @@ class _Batch:
             config = definition.config if definition else None
             if config and config.enabled:
                 plugin = Auto_unarchive(**{**Auto_unarchive.default_config, **json.loads(config.config_json or '{}')})
-                from app.extensions.runtime.task_executor import TaskExecutor
-                data = TaskExecutor._task_to_dict(leg)
+                data = task_to_dict(leg)
                 if plugin.is_active and plugin.enabled_for(data):
                     self.log.set_stage('auto_unarchive')
                     self.log.section('资源盘自动解压')
-                    target = _resolve_dir_fid(adapter, leg.savepath)
+                    target = resolve_dir_fid(adapter, leg.savepath)
                     if not target:
                         raise RuntimeError('未确认资源盘解压保存目录')
                     result = plugin.extract_batch(data, adapter, target, intent, archives,
@@ -132,8 +134,16 @@ class _Batch:
                     return result
             if intent.get('unarchive'):
                 raise RuntimeError('自动解压尚未完成，请先恢复插件配置')
-        listing = {f['file_name']: f.get('size') for f in fetch_savepath_files(adapter, leg.savepath)}
-        if self.goal and not aggregate_sync._has_batch(self.state['files'], listing):
+        listing = {}
+        for f in fetch_savepath_files(adapter, leg.savepath):
+            name = f['file_name']
+            if name in listing and (name in names or name in self.state['files']):
+                raise RuntimeError(f'资源盘存在多个同名文件，暂不下载：{name}')
+            listing[name] = f.get('size')
+        for name, size in intent.get('sizes', {}).items():
+            if name in listing and listing[name] != size:
+                raise RuntimeError(f'资源盘同名文件大小与转存计划不符，暂不下载：{name}')
+        if self.goal and not aggregate_sync.has_batch(self.state['files'], listing):
             raise RuntimeError('资源盘前序文件缺失或大小变化，暂不下载')
         return {name: listing[name] for name in names if name in listing}
 
@@ -185,9 +195,10 @@ class _Batch:
 def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree, progress):
     db = executor.db
     state = aggregate_sync.claim(db, task)
-    status, message = 'success', '聚合追剧完成'
+    status, message = 'success', '本次无新增，无需同步'
     queue = False
     batch = None
+    execution = None
     if state is None:
         paused = json.loads(task.extra_json).get('aggregate_sync_paused')
         status, message = 'skipped', '聚合同步已暂停，跳过本次转存' if paused else '上次聚合任务尚未结束，跳过本次执行'
@@ -215,6 +226,9 @@ def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree
             if queue:
                 state['queued'] = True
                 log.line('已安排后台同步：' + {'download': '下载 → 上传 → 入库', 'upload': '上传 → 入库', 'library': '入库'}[state['stage']])
+                if status == 'success':
+                    execution = start_sync_history(db, task.id, state, log=log,
+                                                   tree_summary=str(batch.tree) if batch else None)
                 aggregate_sync.checkpoint(db, task, state)
             elif status == 'success':
                 aggregate_sync.finish_batch(db, task)
@@ -222,15 +236,22 @@ def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree
                 aggregate_sync.checkpoint(db, task, None)
         except Exception as exc:
             db.rollback()
+            execution = None
+            state.pop('queued', None)
+            state.pop('drama_execution_id', None)
             status, message = 'failed', str(exc) or type(exc).__name__
-            state.update(status='failed', message='等待下次执行核对转存结果')
+            state.update(status='failed', message='等待下次执行核对转存结果' if state['stage'] == 'transfer' else '后台同步未能启动，请重试')
             aggregate_sync.checkpoint(db, task, state)
             queue = False
-    log.line(message)
-    execution = TaskExecution(task_id=task.id, status=status, message=message, stage='aggregate',
-                              started_at=log.started_at, finished_at=datetime.now(), run_log=log.render(),
-                              tree_summary=str(batch.tree) if batch else None, adapter_snapshot='{}', plugins_snapshot='[]')
+    if execution is None:
+        log.line(message)
+        execution = TaskExecution(task_id=task.id, status=status, message=message, stage='aggregate',
+                                  started_at=log.started_at, finished_at=datetime.now(), run_log=log.render(),
+                                  tree_summary=str(batch.tree) if batch else None, adapter_snapshot='{}', plugins_snapshot='[]')
+        db.add(execution)
+        db.commit()
     execution._aggregate = True
+    execution._aggregate_submitted = queue and status == 'success'
     execution._tmdb_skips = log.tmdb_skips
     execution._tv_skips = log.tv_skips
     execution._suspect_folders = log.suspect_folders
@@ -238,10 +259,9 @@ def run_aggregate(executor, task, log, manager, defer_plugins, keep_runtime_tree
     if keep_runtime_tree and batch:
         execution._runtime_tree = batch.tree
         execution._runtime_adapter = batch.primary_adapter
-        execution._runtime_task_data = executor._task_to_dict(task)
-    db.add(execution)
-    db.commit()
+        execution._runtime_task_data = task_to_dict(task)
     if queue:
         # A failed transfer may still have files to sync; the parent already owns that alert.
-        aggregate_sync.submit(task.id, state['attempt_id'], notify_failure=status != 'failed', progress=progress)
+        if not aggregate_sync.submit(task.id, state['attempt_id'], notify_failure=status != 'failed', progress=progress):
+            db.expire_all()
     return execution

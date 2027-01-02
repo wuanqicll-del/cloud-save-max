@@ -1,8 +1,5 @@
 export const USER_READ = 'user:read'
 export const USER_WRITE = 'user:write'
-export const ROLE_READ = 'role:read'
-export const ROLE_WRITE = 'role:write'
-export const PERMISSION_READ = 'permission:read'
 export const DRIVE_ACCOUNT_READ = 'drive_account:read'
 export const DRIVE_ACCOUNT_WRITE = 'drive_account:write'
 export const PLUGIN_READ = 'plugin:read'

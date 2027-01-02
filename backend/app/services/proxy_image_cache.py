@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -7,11 +8,14 @@ import os
 import threading
 import time
 import uuid
+from weakref import WeakValueDictionary
 
 from fastapi import Response
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 import requests
 from starlette.background import BackgroundTask
+
+from app.core.settings import settings
 
 
 @dataclass(frozen=True)
@@ -23,7 +27,7 @@ class ProxyImageCacheConfig:
     max_total_bytes: int
 
 
-_locks: dict[str, threading.Lock] = {}
+_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
 _locks_guard = threading.Lock()
 
 
@@ -58,6 +62,18 @@ def resolve_proxy_image_cache_dir(*, database_url: str, explicit_dir: str | None
         directory = os.path.dirname(path) or "./data"
         return os.path.join(directory, "cache", "proxy_image")
     return os.path.join("./data", "cache", "proxy_image")
+
+
+def proxy_image_config() -> ProxyImageCacheConfig:
+    return ProxyImageCacheConfig(
+        enabled=bool(settings.media_proxy_image_cache_enabled),
+        cache_dir=resolve_proxy_image_cache_dir(
+            database_url=settings.database_url, explicit_dir=settings.media_proxy_image_cache_dir,
+        ),
+        ttl_seconds=max(int(settings.media_proxy_image_cache_ttl_seconds or 0), 1),
+        max_file_bytes=int(settings.media_proxy_image_cache_max_file_bytes or 0),
+        max_total_bytes=int(settings.media_proxy_image_cache_max_total_bytes or 0),
+    )
 
 
 def ensure_dir(path: str) -> bool:
@@ -133,7 +149,11 @@ def try_build_cached_response(
     if not cfg.enabled:
         return None, "BYPASS"
 
-    key, shard_dir, meta_path, bin_path = _paths_for_url(cfg.cache_dir, url)
+    key, _, meta_path, bin_path = _paths_for_url(cfg.cache_dir, url)
+    return _cached_response(key, meta_path, bin_path, if_none_match, cache_control)
+
+
+def _cached_response(key: str, meta_path: str, bin_path: str, if_none_match: str | None, cache_control: str) -> tuple[Response | None, str]:
     if not os.path.exists(meta_path) or not os.path.exists(bin_path):
         return None, "MISS"
 
@@ -179,7 +199,7 @@ def fetch_store_and_build_response(
 
     lock = _get_lock(key)
     with lock:
-        cached, state = try_build_cached_response(cfg=cfg, url=url, if_none_match=None, cache_control=cache_control)
+        cached, _ = _cached_response(key, meta_path, bin_path, None, cache_control)
         if cached is not None:
             cached.headers["X-Proxy-Cache"] = "HIT"
             return cached, "HIT"
@@ -249,6 +269,69 @@ def _atomic_write_json(path: str, data: dict) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(payload)
     os.replace(tmp_path, path)
+
+
+def _valid_thumbnail(data: bytes, content_type: str | None) -> bool:
+    return (
+        (content_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
+        or (content_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (content_type == "image/webp" and data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+    )
+
+
+def cached_thumbnail_response(
+    *,
+    url: str,
+    if_none_match: str | None,
+    fetch: Callable[[str], tuple[bytes, str]],
+    max_bytes: int,
+) -> Response:
+    """Keep small, bounded images available even when the disk cache cannot be written."""
+    cfg = proxy_image_config()
+    key, shard_dir, meta_path, bin_path = _paths_for_url(cfg.cache_dir, url)
+    cache_control = f"public, max-age={cfg.ttl_seconds}"
+    with _get_lock(key):
+        if cfg.enabled:
+            try:
+                cached, _ = _cached_response(key, meta_path, bin_path, if_none_match, cache_control)
+                if cached is not None:
+                    if cached.status_code == 304:
+                        return cached
+                    with open(bin_path, "rb") as f:
+                        data = f.read(max_bytes + 1)
+                    if len(data) <= max_bytes and _valid_thumbnail(data, cached.media_type):
+                        if cached.headers["ETag"] == _format_etag(hashlib.sha256(data).hexdigest()):
+                            return Response(data, headers=dict(cached.headers))
+            except (OSError, ValueError, RecursionError):
+                pass
+
+        data, content_type = fetch(url)
+        if len(data) > max_bytes or not _valid_thumbnail(data, content_type):
+            raise ValueError("Invalid thumbnail")
+        etag = hashlib.sha256(data).hexdigest()
+        state = "BYPASS"
+        if (cfg.enabled and (cfg.max_file_bytes <= 0 or len(data) <= cfg.max_file_bytes)
+                and (cfg.max_total_bytes <= 0 or len(data) <= cfg.max_total_bytes) and ensure_dir(shard_dir)):
+            temp = f"{bin_path}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(temp, "wb") as f:
+                    f.write(data)
+                os.replace(temp, bin_path)
+                now = _now_ts()
+                _atomic_write_json(meta_path, {
+                    "url": url, "content_type": content_type, "etag": etag, "size": len(data),
+                    "created_at": now, "expires_at": now + cfg.ttl_seconds,
+                })
+                state = "MISS"
+                _enforce_total_size_limit(cfg=cfg)
+            except (OSError, ValueError, RecursionError):
+                if state == "BYPASS":
+                    _best_effort_delete(meta_path, bin_path)
+            finally:
+                _best_effort_delete(temp, temp)
+        return Response(data, media_type=content_type, headers={
+            "Cache-Control": cache_control, "ETag": _format_etag(etag), "X-Proxy-Cache": state,
+        })
 
 
 def _best_effort_close(res: requests.Response) -> None:

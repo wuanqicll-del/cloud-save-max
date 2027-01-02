@@ -1,13 +1,20 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
+import { createRouter, type RouteRecordRaw } from 'vue-router'
+import { appHistory, installMobileBack } from './mobileBack'
+import { installEdgeBack } from './edgeBack'
 
 import { constantRoutes } from '@/router/routes'
 import { useAuthStore } from '@/stores/auth'
 import { useSetupStore } from '@/stores/setup'
 
 export const router = createRouter({
-  history: createWebHistory(),
+  history: appHistory,
   routes: constantRoutes,
+  scrollBehavior: (to, from, saved) => saved || (to.path !== from.path ? { top: 0 } : false),
 })
+
+const removeBack = installMobileBack(router)
+const removeSwipe = installEdgeBack(router)
+if (import.meta.hot) import.meta.hot.dispose(() => { removeBack(); removeSwipe() })
 
 let dynamicReady = false
 

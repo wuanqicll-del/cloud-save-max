@@ -33,6 +33,7 @@ class TaskUpdateIn(BaseModel):
     shareurl: str | None = None
     savepath: str | None = Field(default=None, min_length=1, max_length=255)
     sync_task_uids: list[str] | None = None
+    removed_sync_task_uids: list[str] | None = None
     pattern: str | None = None
     replace: str | None = Field(default=None, max_length=255)
     ignore_extension: bool | None = None
@@ -89,6 +90,8 @@ class TaskOut(BaseModel):
     tmdb_media_type: str | None = None
     tmdb_status: str | None = None
     tmdb_is_ended: bool | None = None
+    poster_path: str | None = None
+    backdrop_path: str | None = None
     drama_update_progress: DramaUpdateProgressOut | None = None
     aggregate_progress: dict[str, Any] | None = None
     enabled: bool

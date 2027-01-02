@@ -20,10 +20,6 @@ def truncate(value: str, *, limit: int = 3500) -> str:
     return text[: limit - 20] + "\n\n... 已截断 ..."
 
 
-def bool_text(value: Any) -> str:
-    return "是" if bool(value) else "否"
-
-
 def switch_text(value: Any) -> str:
     return "开" if bool(value) else "关"
 
@@ -67,9 +63,9 @@ def _short_text(value: Any, limit: int = 72) -> str:
     return text[: limit - 1] + "…"
 
 
-def _nested_value(target: dict[str, Any], path: str) -> Any:
+def nested_value(target: dict[str, Any], path: str) -> Any:
     node: Any = target
-    for part in [p for p in str(path).split(".") if p]:
+    for part in filter(None, str(path).split(".")):
         if not isinstance(node, dict):
             return None
         node = node.get(part)
@@ -241,11 +237,17 @@ def sync_detail_message(item: dict[str, Any]) -> str:
     return truncate("\n".join(lines))
 
 
-def sync_detail_keyboard(sync_task_id: int, enabled: bool, *, back_page: int = 1) -> dict[str, Any]:
+def sync_detail_keyboard(sync_task_id: int, enabled: bool, *, execution: dict[str, Any] | None = None,
+                         back_page: int = 1) -> dict[str, Any]:
     toggle_text = "⏸️ 停用" if enabled else "▶️ 启用"
+    controls = [button("▶️ 运行", "syn", "run", sync_task_id)]
+    if execution and execution.get('status') == 'running' and not execution.get('finished_at'):
+        controls = [button('🔄 刷新状态', 'syn', 'detail', sync_task_id)]
+        if not execution.get('cancel_requested_at') and execution.get('id'):
+            controls.append(button('⏹️ 取消运行', 'syn', 'cancel', sync_task_id, execution['id']))
     return keyboard(
         [
-            [button("▶️ 运行", "syn", "run", sync_task_id), button("⏹️ 取消运行", "syn", "cancel", sync_task_id)],
+            controls,
             [button(toggle_text, "syn", "toggle", sync_task_id), button("✏️ 编辑", "syn", "edit", sync_task_id)],
             [button("🧾 执行记录", "syn", "execs", sync_task_id), button("🗑️ 删除", "syn", "delete", sync_task_id)],
             [button("📋 返回列表", "syn", "list", back_page), button("🏠 首页", "home")],
@@ -373,8 +375,8 @@ def setting_domain_keyboard(
 def _editor_field_value(field: dict[str, Any], draft: dict[str, Any]) -> str:
     key = str(field.get("key") or "")
     display_key = str(field.get("display_key") or "")
-    value = _nested_value(draft, display_key) if display_key else _nested_value(draft, key)
-    raw_value = _nested_value(draft, key)
+    raw_value = nested_value(draft, key)
+    value = nested_value(draft, display_key) if display_key else raw_value
     field_type = str(field.get("type") or "")
     if key == "account_name":
         return str(value if value not in (None, "") else "自动")

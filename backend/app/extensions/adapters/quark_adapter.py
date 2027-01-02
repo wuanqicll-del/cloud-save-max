@@ -82,8 +82,6 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     def _send_request(self, method: str, url: str, **kwargs):
         """发送 HTTP 请求"""
         import requests
-        import random
-        from datetime import datetime
         self._throttle_request()
         
         headers = {
@@ -349,8 +347,6 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             if poll_once or response["data"]["status"] == 2:
                 break
             else:
-                if retry_index == 0:
-                    pass
                 retry_index += 1
                 time.sleep(0.500)
         return response

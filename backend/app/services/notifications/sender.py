@@ -8,17 +8,6 @@ from app.services.notifications import legacy_notify
 from app.services.notifications.settings import get_or_create_notification_setting, load_notification_config
 
 
-def _get_channel_enabled_map(config: dict[str, Any]) -> dict[str, bool]:
-    raw = (config or {}).get("__channel_enabled")
-    if not isinstance(raw, dict):
-        return {}
-    result: dict[str, bool] = {}
-    for key, value in raw.items():
-        if isinstance(key, str):
-            result[key] = bool(value)
-    return result
-
-
 def send_test(
     title: str,
     content: str,
@@ -36,26 +25,19 @@ def _should_send(config: dict[str, Any], title: str, content: str) -> bool:
     text = f"{title} {content}".lower()
 
     # 排除关键词
-    exclude_keywords = [str(k).strip().lower() for k in (config.get("__exclude_keywords") or []) if str(k).strip()]
+    exclude_keywords = [word.lower() for k in (config.get("__exclude_keywords") or []) if (word := str(k).strip())]
     if exclude_keywords:
         exclude_mode = str(config.get("__exclude_mode") or "any").strip()
-        if exclude_mode == "all":
-            if exclude_keywords and all(k in text for k in exclude_keywords):
-                return False
-        else:
-            if any(k in text for k in exclude_keywords):
-                return False
+        exclude = all if exclude_mode == "all" else any
+        if exclude(k in text for k in exclude_keywords):
+            return False
 
     # 包含关键词（只有包含才发送）
-    filter_keywords = [str(k).strip().lower() for k in (config.get("__filter_keywords") or []) if str(k).strip()]
+    filter_keywords = [word.lower() for k in (config.get("__filter_keywords") or []) if (word := str(k).strip())]
     if filter_keywords:
         filter_mode = str(config.get("__filter_mode") or "all").strip()
-        if filter_mode == "any":
-            if not any(k in text for k in filter_keywords):
-                return False
-        else:
-            if not all(k in text for k in filter_keywords):
-                return False
+        include = any if filter_mode == "any" else all
+        return include(k in text for k in filter_keywords)
 
     return True
 

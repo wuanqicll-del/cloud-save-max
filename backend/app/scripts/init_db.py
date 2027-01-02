@@ -7,20 +7,13 @@ from sqlalchemy import select
 from app.core.permission_seed import PERMISSIONS_SEED
 from app.core.permissions import (
     DRIVE_ACCOUNT_READ,
-    DRIVE_ACCOUNT_WRITE,
     NOTIFY_READ,
-    NOTIFY_WRITE,
     PERMISSION_READ,
     PLUGIN_READ,
-    PLUGIN_WRITE,
     ROLE_READ,
-    ROLE_WRITE,
     SYNC_READ,
     TASK_READ,
-    TASK_RUN,
-    TASK_WRITE,
     USER_READ,
-    USER_WRITE,
 )
 from app.db.session import SessionLocal
 from app.models.permission import Permission

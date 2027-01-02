@@ -6,6 +6,8 @@ import uuid
 
 from app.core.metrics import metrics_store
 
+access_logger = logging.getLogger("app.access")
+
 
 class TimingMiddleware:
     def __init__(self, app):
@@ -16,19 +18,15 @@ class TimingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        access_logger = logging.getLogger("app.access")
-
         start = time.perf_counter()
         method = str(scope.get("method") or "")
         path = str(scope.get("path") or "")
         key = f"{method} {path}"
         query_string = scope.get("query_string") or b""
-        query = query_string.decode("latin-1") if query_string else "-"
-        headers = list(scope.get("headers") or [])
 
         rid: str | None = None
         xff: str | None = None
-        for k, v in headers:
+        for k, v in scope.get("headers") or ():
             lk = (k or b"").lower()
             if rid is None and lk == b"x-request-id":
                 rid = (v or b"").decode("latin-1").strip()[:128]
@@ -48,23 +46,18 @@ class TimingMiddleware:
             if isinstance(client, (list, tuple)) and client:
                 client_ip = str(client[0] or "")
 
-        status_code = 0
-
         async def send_wrapper(message):
-            nonlocal status_code
             if message.get("type") == "http.response.start":
-                status_code = int(message.get("status") or 0)
                 ttfb_ms = (time.perf_counter() - start) * 1000.0
-                out_headers = list(message.get("headers") or [])
                 out_headers = [
                     (k, v)
-                    for (k, v) in out_headers
+                    for (k, v) in message.get("headers") or ()
                     if (k or b"").lower() not in {b"x-response-time-ms", b"x-request-id"}
                 ]
                 out_headers.append((b"x-response-time-ms", f"{ttfb_ms:.2f}".encode("ascii")))
                 out_headers.append((b"x-request-id", rid.encode("ascii", "ignore") or b"-"))
                 message["headers"] = out_headers
-            if message.get("type") == "http.response.body" and not message.get("more_body", False):
+            elif message.get("type") == "http.response.body" and not message.get("more_body", False):
                 elapsed_ms = (time.perf_counter() - start) * 1000.0
                 metrics_store.record(key, elapsed_ms)
             await send(message)
@@ -78,7 +71,7 @@ class TimingMiddleware:
                 rid,
                 method,
                 path,
-                query,
+                query_string.decode("latin-1") if query_string else "-",
                 elapsed_ms,
                 client_ip,
             )

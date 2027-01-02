@@ -1,8 +1,20 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
+
+
+_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def cache_display_time(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_DISPLAY_TZ)
 
 
 class CacheDeleteOut(BaseModel):

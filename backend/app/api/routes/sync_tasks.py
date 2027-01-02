@@ -1,44 +1,46 @@
 import json
-import logging
-import queue
-import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session, defer, lazyload
+from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
-from app.core.errors import ApiError, bad_request, not_found
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.permissions import SYNC_READ, SYNC_RUN, SYNC_WRITE
 from app.db.session import SessionLocal, get_db
-from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.sync_executor import SyncExecutor
 from app.models.sync_execution import SyncExecution
 from app.models.sync_task import SyncTask
-from app.models.sync_task_drama_link import SyncTaskDramaLink
-from app.models.task import Task
 from app.schemas.sync_execution_files import SyncExecutionFileOut
-from app.schemas.sync_task import SyncCancelIn, SyncExecutionOut, SyncRunIn, SyncTaskCreateIn, SyncTaskOut, SyncTaskUpdateIn
+from app.schemas.sync_task import (
+    SyncCancelIn,
+    SyncExecutionOut,
+    SyncRunIn,
+    SyncTaskCreateIn,
+    SyncTaskOut,
+    SyncTaskUpdateIn,
+)
 from app.schemas.path_browse import PathBrowseIn, PathBrowseItemOut, PathBrowseOut, PathBrowsePathOut
 from app.services import audit
-from app.services import aggregate_sync
-from app.services.aggregate_plan import aggregate_roles
-from app.services.sync_tasks import (
-    browse_local_dir,
+from app.services.sync.control import request_sync_cancel, require_not_running
+from app.services.sync.paths import browse_local_dir
+from app.services.sync.queries import linked_drama_uids, list_sync_execution_files, list_sync_executions, list_sync_task_views
+from app.services.sync.tasks import (
     create_sync_task,
     delete_sync_task,
     get_sync_task,
-    list_sync_execution_files,
-    list_sync_executions,
     update_sync_task,
 )
+from app.api.routes.aggregate_sync import router as aggregate_router
+from app.api.execution_stream import execution_stream
 
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -114,25 +116,14 @@ def post_cancel_sync_execution(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    execution = (
-        db.execute(select(SyncExecution).where(SyncExecution.id == sync_execution_id, SyncExecution.sync_task_id == sync_task_id))
-        .scalars()
-        .first()
+    execution, changed = request_sync_cancel(
+        db,
+        sync_task_id,
+        execution_id=sync_execution_id,
+        actor_user_id=int(current.user.id),
+        cancel_message=str(payload.message) if payload and payload.message else None,
     )
-    if execution is None:
-        raise ApiError(code="SYNC_EXECUTION_NOT_FOUND", message="同步执行不存在", http_status=404)
-    if str(execution.status or "") != "running" or execution.finished_at is not None:
-        raise ApiError(code="SYNC_EXECUTION_NOT_RUNNING", message="同步执行不在运行中", http_status=409)
-
-    if execution.cancel_requested_at is None:
-        now = datetime.now()
-        execution.cancel_requested_at = now
-        execution.cancel_requested_by = int(current.user.id)
-        execution.cancel_message = str(payload.message) if payload and payload.message else None
-        execution.stage = "aborting"
-        execution.message = "cancel requested"
-        execution.heartbeat_at = now
-
+    if changed:
         audit.write_audit_log(
             db,
             actor_user_id=current.user.id,
@@ -152,91 +143,13 @@ def post_cancel_sync_execution(
 
 @router.get("", response_model=list[SyncTaskOut], dependencies=[Depends(require_permissions(SYNC_READ))])
 def get_sync_tasks(current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.scalars(select(SyncTask).options(lazyload('*')).order_by(SyncTask.id.desc())).all()
-    uids = [str(t.uid) for t in rows if getattr(t, "uid", None)]
-    mapping: dict[str, list[str]] = {}
-    if uids:
-        links = db.execute(select(SyncTaskDramaLink).where(SyncTaskDramaLink.sync_task_uid.in_(uids))).scalars().all()
-        for it in links:
-            mapping.setdefault(str(it.sync_task_uid), []).append(str(it.task_uid))
-    roles = aggregate_roles(db)
-    latest_ids = select(func.max(SyncExecution.id)).group_by(SyncExecution.sync_task_id)
-    latest = {row.sync_task_id: row for row in db.scalars(select(SyncExecution).where(
-        SyncExecution.id.in_(latest_ids)).options(lazyload('*'), defer(SyncExecution.run_log)))}
-    return [_task_out(t, drama_task_uids=mapping.get(t.uid), roles=roles.get(t.uid), latest=latest.get(t.id)) for t in rows]
+    return [
+        _task_out(view.task, drama_task_uids=view.drama_task_uids, roles=view.aggregate_roles, latest=view.latest_execution)
+        for view in list_sync_task_views(db)
+    ]
 
 
-def _aggregate_owner(db, task_id):
-    task = db.get(Task, task_id)
-    extra = json.loads(task.extra_json or '{}') if task else {}
-    if not extra.get('aggregate'):
-        raise not_found('AGGREGATE_NOT_FOUND', '聚合任务不存在')
-    if (extra.get('_aggregate_pending') or {}).get('status') == 'running':
-        raise bad_request('AGGREGATE_BUSY', '聚合任务正在执行')
-    return task, extra
-
-
-@router.patch('/aggregate/{task_id:int}', dependencies=[Depends(require_permissions(SYNC_WRITE))])
-def set_aggregate_enabled(task_id: int, enabled: bool, db: Session = Depends(get_db)):
-    task, extra = _aggregate_owner(db, task_id)
-    if enabled:
-        extra.pop('aggregate_sync_paused', None)
-    else:
-        extra['aggregate_sync_paused'] = True
-    changed = db.execute(update(Task).where(Task.id == task_id, Task.extra_json == task.extra_json)
-                         .values(extra_json=json.dumps(extra, ensure_ascii=False))).rowcount
-    if not changed:
-        raise bad_request('AGGREGATE_BUSY', '聚合状态已变化，请刷新')
-    db.commit()
-    return {'ok': True}
-
-
-@router.post('/aggregate/{task_id:int}/reset', dependencies=[Depends(require_permissions(SYNC_WRITE))])
-def reset_aggregate_progress(task_id: int, version: str, request: Request,
-                             current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task, _ = _aggregate_owner(db, task_id)
-    aggregate_sync.reset_pending(db, task, version)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='aggregate.reset', target_type='task',
-                          target_id=str(task_id), ip=request.client.host if request.client else None,
-                          user_agent=request.headers.get('user-agent'))
-    db.commit()
-    return {'ok': True}
-
-
-@router.post('/aggregate/{task_id:int}/cancel-queue', dependencies=[Depends(require_permissions(SYNC_RUN))])
-def cancel_aggregate_queue(task_id: int, version: str, request: Request,
-                           current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    task = db.get(Task, task_id)
-    if not task or not aggregate_sync.leave_queue(db, task, version, cancel=True):
-        raise bad_request('AGGREGATE_CHANGED', '本次排队已结束或批次已变化，请刷新后确认')
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='aggregate.cancel_queue', target_type='task',
-                          target_id=str(task_id), ip=request.client.host if request.client else None,
-                          user_agent=request.headers.get('user-agent'))
-    db.commit()
-    return {'ok': True}
-
-
-@router.post('/aggregate/{task_id:int}/run', dependencies=[Depends(require_permissions(SYNC_RUN))])
-def run_aggregate_sync(task_id: int, version: str, db: Session = Depends(get_db)):
-    task, extra = _aggregate_owner(db, task_id)
-    pending = extra.get('_aggregate_pending') or {}
-    if not version or aggregate_sync.reset_version(pending) != version:
-        raise bad_request('AGGREGATE_CHANGED', '没有可重试的当前批次，请刷新或从追剧任务发起')
-    if pending.get('stage') == 'transfer':
-        raise bad_request('AGGREGATE_TRANSFER', '请先从追剧任务核对转存结果')
-    if pending.get('sync_only') or (pending.get('stage') != 'library' and not pending.get('files')):
-        raise bad_request('AGGREGATE_MANIFEST', '缺少转存清单，请重置进度后重新执行追剧')
-    uids = extra.get('aggregate_sync_uids') or []
-    ids = db.scalars(select(SyncTask.id).where(SyncTask.uid.in_(uids), SyncTask.enabled.is_(True))).all()
-    if len(ids) != 3:
-        raise bad_request('AGGREGATE_MISSING', '请先检查并启用三个同步阶段')
-    if db.scalar(select(SyncExecution.id).where(SyncExecution.sync_task_id.in_(ids), SyncExecution.status == 'running')):
-        raise bad_request('AGGREGATE_BUSY', '关联同步正在执行，请稍后重试')
-    state = aggregate_sync.claim(db, task, queued=True)
-    if not state:
-        raise bad_request('AGGREGATE_BUSY', '任务已停用或正在执行，请刷新')
-    aggregate_sync.submit(task_id, state['attempt_id'])
-    return {'ok': True}
+router.include_router(aggregate_router)
 
 
 @router.post("", response_model=SyncTaskOut, dependencies=[Depends(require_permissions(SYNC_WRITE))])
@@ -264,8 +177,7 @@ def post_sync_task(request: Request, payload: SyncTaskCreateIn, current: Current
     )
     db.commit()
     db.refresh(task)
-    linked = db.execute(select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(task.uid))).scalars().all()
-    return _task_out(task, drama_task_uids=[str(x) for x in linked if x])
+    return _task_out(task, drama_task_uids=linked_drama_uids(db, task.uid))
 
 
 @router.patch("/{sync_task_id:int}", response_model=SyncTaskOut, dependencies=[Depends(require_permissions(SYNC_WRITE))])
@@ -283,8 +195,7 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
     )
     db.commit()
     db.refresh(task)
-    linked = db.execute(select(SyncTaskDramaLink.task_uid).where(SyncTaskDramaLink.sync_task_uid == str(task.uid))).scalars().all()
-    return _task_out(task, drama_task_uids=[str(x) for x in linked if x])
+    return _task_out(task, drama_task_uids=linked_drama_uids(db, task.uid))
 
 
 @router.delete("/{sync_task_id:int}", dependencies=[Depends(require_permissions(SYNC_WRITE))])
@@ -315,8 +226,9 @@ def get_sync_task_execution_latest(
     max_log_chars: int = 0,
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
+    execution_id: int | None = None,
 ):
-    rows = list_sync_executions(db, sync_task_id, limit=1)
+    rows = list_sync_executions(db, sync_task_id, execution_id=execution_id, limit=1)
     if not rows:
         return None
     out = _execution_out(rows[0])
@@ -381,25 +293,9 @@ def post_run_sync_task(
     db: Session = Depends(get_db),
 ):
     override = payload.strategy.model_dump(mode="json") if payload and payload.strategy else None
-    if logger.isEnabledFor(logging.DEBUG):
-        pass
-    running = (
-        db.execute(
-            select(SyncExecution)
-            .where(SyncExecution.sync_task_id == sync_task_id, SyncExecution.status == "running", SyncExecution.finished_at.is_(None))
-            .order_by(SyncExecution.started_at.desc())
-        )
-        .scalars()
-        .first()
-    )
-    if running is not None:
-        if logger.isEnabledFor(logging.DEBUG):
-            pass
-        raise ApiError(code="SYNC_TASK_RUNNING", message="同步任务正在执行", http_status=409, detail=str(running.id))
+    require_not_running(db, sync_task_id)
     task = get_sync_task(db, sync_task_id)
     execution = SyncExecutor(db).run_sync_task(task, strategy_override=override)
-    if logger.isEnabledFor(logging.DEBUG):
-        pass
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,
@@ -425,21 +321,7 @@ def post_run_sync_task_stream(
 ):
     init_payload = {"sync_task_id": int(sync_task_id), "started_at": datetime.now().isoformat()}
     with SessionLocal() as adb:
-        running = (
-            adb.execute(
-                select(SyncExecution)
-                .where(
-                    SyncExecution.sync_task_id == sync_task_id,
-                    SyncExecution.status == "running",
-                    SyncExecution.finished_at.is_(None),
-                )
-                .order_by(SyncExecution.started_at.desc())
-            )
-            .scalars()
-            .first()
-        )
-        if running is not None:
-            raise ApiError(code="SYNC_TASK_RUNNING", message="同步任务正在执行", http_status=409, detail=str(running.id))
+        require_not_running(adb, sync_task_id)
         audit.write_audit_log(
             adb,
             actor_user_id=current.user.id,
@@ -452,89 +334,24 @@ def post_run_sync_task_stream(
         )
         adb.commit()
 
-    q: queue.Queue[tuple[str, object]] = queue.Queue()
-    done_sentinel = object()
-
-    def emit_line(line: str) -> None:
-        q.put(("log", line))
-
-    def emit_stage(stage: str) -> None:
-        q.put(("stage", stage))
-
-    def emit_progress(payload: dict) -> None:
-        q.put(("progress", dict(payload or {})))
-
     override = payload.strategy.model_dump(mode="json") if payload and payload.strategy else None
 
-    def worker() -> None:
-        with SessionLocal() as wdb:
-            log = ExecutionLog(emit_line=emit_line, emit_stage=emit_stage, emit_progress=emit_progress)
-            try:
-                if logger.isEnabledFor(logging.DEBUG):
-                    pass
-                wtask = get_sync_task(wdb, sync_task_id)
-                execution = SyncExecutor(wdb).run_sync_task(wtask, log=log, strategy_override=override)
-                wdb.commit()
-                wdb.refresh(execution)
-                if logger.isEnabledFor(logging.DEBUG):
-                    pass
-                q.put(("done", {"status": execution.status, "message": execution.message, "execution": _execution_out(execution).model_dump(mode="json")}))
-            except Exception as exc:
-                wdb.rollback()
-                message = getattr(exc, "message", None) or str(exc).strip() or type(exc).__name__
-                if logger.isEnabledFor(logging.DEBUG):
-                    pass
-                q.put(
-                    (
-                        "done",
-                        {
-                            "status": "failed",
-                            "message": message,
-                            "execution": {
-                                "id": 0,
-                                "sync_task_id": sync_task_id,
-                                "status": "failed",
-                                "started_at": log.started_at.isoformat(),
-                                "finished_at": datetime.now().isoformat(),
-                                "stage": log.stage,
-                                "run_log": log.render(),
-                                "stats": {},
-                                "message": message,
-                            },
-                        },
-                    )
-                )
-            finally:
-                q.put(("done_sentinel", done_sentinel))
+    def run(db, log):
+        def started(execution: SyncExecution) -> None:
+            # The initial stream event precedes the transaction that assigns this ID.
+            log.progress({
+                "sync_task_id": sync_task_id,
+                "execution_id": execution.id,
+                "started_at": execution.started_at.isoformat(),
+            })
 
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
+        task = get_sync_task(db, sync_task_id)
+        execution = SyncExecutor(db).run_sync_task(task, log=log, strategy_override=override, on_started=started)
+        db.commit()
+        db.refresh(execution)
+        return _execution_out(execution)
 
-    def sse(event: str, data: object) -> bytes:
-        payload = json.dumps(data, ensure_ascii=False)
-        return f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
+    def failed(initial, _log, _message):
+        return {"sync_task_id": initial["sync_task_id"], "stats": {}}
 
-    def gen():
-        yield sse("init", init_payload)
-        while True:
-            try:
-                kind, value = q.get(timeout=15)
-            except queue.Empty:
-                yield b": ping\n\n"
-                continue
-            if kind == "log":
-                yield sse("log", {"line": str(value)})
-                continue
-            if kind == "stage":
-                yield sse("stage", {"stage": str(value)})
-                continue
-            if kind == "progress":
-                yield sse("progress", value)
-                continue
-            if kind == "done":
-                yield sse("done", value)
-                continue
-            if kind == "done_sentinel":
-                break
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return execution_stream(init_payload, run, failed, progress=True)

@@ -8,13 +8,13 @@ import requests
 
 from app.core.deps import require_permissions
 from app.core.permissions import TASK_READ
-from app.core.settings import settings
 from app.db.session import get_db
 from app.schemas.media_discovery import DoubanCategoryListOut, MediaDiscoverListOut, TMDBDetailOut, TMDBSearchListOut
 from app.services.media_discovery import fetch_douban_list, list_douban_categories, tmdb_detail, tmdb_search
-from app.services.proxy_image_cache import ProxyImageCacheConfig, fetch_store_and_build_response, resolve_proxy_image_cache_dir, try_build_cached_response
-from app.services.tmdb_rename import has_episode_issue
-from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
+from app.services.proxy_image_cache import fetch_store_and_build_response, proxy_image_config, try_build_cached_response
+from app.services.tmdb.images import ImageKind, thumbnail_response
+from app.services.tmdb.rename import has_episode_issue
+from app.services.tmdb.settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 from app.thirdparty.douban_client import DoubanClient
 
 
@@ -96,6 +96,11 @@ def get_tmdb_detail(
     )
 
 
+@router.get("/tmdb-image", response_class=Response)
+def get_tmdb_image(request: Request, path: str = Query(..., max_length=134), kind: ImageKind = Query(...)):
+    return thumbnail_response(path, kind, request.headers.get("if-none-match"))
+
+
 @router.get("/proxy-image")
 def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_length=2048)):
     parsed = urlparse(url)
@@ -116,18 +121,8 @@ def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_le
     }
     
     try:
-        ttl = max(int(settings.media_proxy_image_cache_ttl_seconds or 0), 1)
-        cache_control = f"public, max-age={ttl}"
-        cfg = ProxyImageCacheConfig(
-            enabled=bool(settings.media_proxy_image_cache_enabled),
-            cache_dir=resolve_proxy_image_cache_dir(
-                database_url=settings.database_url,
-                explicit_dir=settings.media_proxy_image_cache_dir,
-            ),
-            ttl_seconds=ttl,
-            max_file_bytes=int(settings.media_proxy_image_cache_max_file_bytes or 0),
-            max_total_bytes=int(settings.media_proxy_image_cache_max_total_bytes or 0),
-        )
+        cfg = proxy_image_config()
+        cache_control = f"public, max-age={cfg.ttl_seconds}"
 
         cached, _state = try_build_cached_response(
             cfg=cfg,

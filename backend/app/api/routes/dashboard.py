@@ -4,8 +4,8 @@ from sqlalchemy.orm import Session
 from app.core.deps import CurrentUser, get_current_user
 from app.db.session import get_db
 from app.schemas.dashboard import CapacityOverviewOut, DramaOverviewOut
-from app.services.dashboard_drama import build_drama_overview
-from app.services.drive_accounts import build_capacity_overview
+from app.services.drama.dashboard import build_drama_overview
+from app.services.drives.accounts import build_capacity_overview
 
 router = APIRouter()
 

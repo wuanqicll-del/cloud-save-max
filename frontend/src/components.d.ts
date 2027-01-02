@@ -11,12 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
-    CapacityAccountCard: typeof import('./components/dashboard/CapacityAccountCard.vue')['default']
-    CapacityHero: typeof import('./components/dashboard/CapacityHero.vue')['default']
-    DramaTaskDrawer: typeof import('./components/tasks/DramaTaskDrawer.vue')['default']
-    DramaTrend: typeof import('./components/dashboard/DramaTrend.vue')['default']
-    DriveAccountDrawer: typeof import('./components/extensions/DriveAccountDrawer.vue')['default']
-    EChartsLineChart: typeof import('./components/dashboard/EChartsLineChart.vue')['default']
+    CronPreviewDialog: typeof import('./components/CronPreviewDialog.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
     ElBreadcrumb: typeof import('element-plus/es')['ElBreadcrumb']
     ElBreadcrumbItem: typeof import('element-plus/es')['ElBreadcrumbItem']
@@ -68,11 +63,6 @@ declare module 'vue' {
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     ElTransfer: typeof import('element-plus/es')['ElTransfer']
     ElTree: typeof import('element-plus/es')['ElTree']
-    NotificationChannelCard: typeof import('./components/extensions/NotificationChannelCard.vue')['default']
-    NotificationChannelDrawer: typeof import('./components/extensions/NotificationChannelDrawer.vue')['default']
-    PluginCard: typeof import('./components/extensions/PluginCard.vue')['default']
-    PluginConfigDrawer: typeof import('./components/extensions/PluginConfigDrawer.vue')['default']
-    RoleAssignDialog: typeof import('./components/users/RoleAssignDialog.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
   }

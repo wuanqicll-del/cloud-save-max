@@ -3,24 +3,23 @@ from sqlalchemy.orm import Session
 
 import json
 
-from app.core.errors import ApiError, bad_request, not_found
+from app.core.errors import ApiError, bad_request
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import DRIVE_ACCOUNT_READ, DRIVE_ACCOUNT_WRITE
 from app.db.session import get_db
 from app.schemas.drive_account import DriveAccountCreateIn, DriveAccountOut, DriveAccountStatusIn, DriveAccountUpdateIn, DriveTypeOut
 from app.schemas.drive_account_auth import DriveAccountCaptchaSubmitIn, DriveAccountSmsSubmitIn
 from app.schemas.drive_account_probe_scheduler import DriveAccountProbeSchedulerSettingOut, DriveAccountProbeSchedulerSettingUpdateIn
-from app.extensions.adapters.drive_auth import DriveAuthRequired
-from app.extensions.adapters.aliyun_adapter import AliyunAdapter
-from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.task_scheduler import task_scheduler_manager
 from app.models.drive_account import DriveAccount
-from app.services.drive_account_probe_scheduler import get_or_create_drive_account_probe_scheduler_setting, update_drive_account_probe_scheduler_setting
-from app.services.drive_account_auth_sessions import create_auth_session, delete_auth_session, get_auth_session
+from app.services.drives.probe_schedule import get_or_create_drive_account_probe_scheduler_setting, update_drive_account_probe_scheduler_setting
+from app.services.drives import authentication
+from app.services.drives.auth_sessions import DriveAccountAuthSession
 from app.services import audit
-from app.services.drive_accounts import (
+from app.services.drives.accounts import (
     create_drive_account,
     delete_drive_account,
+    get_drive_account,
     list_drive_accounts,
     probe_drive_account,
     refresh_drive_account_profiles,
@@ -41,10 +40,7 @@ def _out(item) -> DriveAccountOut:
 
 @router.get('/auth/{session_id}', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
 def get_auth_session_status(session_id: str):
-    session = get_auth_session(session_id)
-    if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
-    return {"account_id": session.account_id, "drive_type": session.drive_type, "method": session.method, "session_id": session.session_id, "payload": session.payload}
+    return authentication.require_session(session_id).status()
 
 
 @router.get('', response_model=list[DriveAccountOut], dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_READ))])
@@ -78,9 +74,7 @@ def get_drive_account_probe_scheduler_setting(db: Session = Depends(get_db)):
 def patch_drive_account_probe_scheduler_setting(request: Request, payload: DriveAccountProbeSchedulerSettingUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     setting = update_drive_account_probe_scheduler_setting(db, **payload.model_dump(exclude_unset=True))
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.probe_scheduler.update', target_type='drive_account_probe_scheduler_setting', target_id=str(setting.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
-    db.commit()
-    db.refresh(setting)
-    task_scheduler_manager.reload()
+    task_scheduler_manager.commit_setting(db, setting)
     return _probe_scheduler_out(setting)
 
 
@@ -193,173 +187,57 @@ def post_account_auth_start(request: Request, account_id: int, current: CurrentU
 
 @router.post('/{account_id}/auth/qrcode/start', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_qrcode_start(request: Request, account_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    account = db.get(DriveAccount, account_id)
-    if account is None:
-        raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
-    if account.drive_type != "aliyun":
-        raise bad_request("DRIVE_ACCOUNT_AUTH_UNSUPPORTED", "当前账号不支持扫码认证")
-    resp = AliyunAdapter.generate_qrcode()
-    if not isinstance(resp, dict) or not resp.get("success"):
-        raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
-    data = resp.get("data") or {}
-    session = create_auth_session(
-        account_id=account.id,
-        drive_type=account.drive_type,
-        method="qrcode",
-        adapter={"t": data.get("t") or "", "ck": data.get("ck") or ""},
-        payload={"qrcode_url": data.get("qrCodeUrl") or "", "status": "NEW"},
-    )
+    session = authentication.start_qrcode(get_drive_account(db, account_id))
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_start', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
-    return {"account_id": account.id, "drive_type": account.drive_type, "method": "qrcode", "session_id": session.session_id, "payload": session.payload}
+    return session.status()
+
+
+def _finish_auth(
+    request: Request, current: CurrentUser, db: Session,
+    result: DriveAccount | DriveAccountAuthSession, action: str,
+) -> DriveAccountOut:
+    if isinstance(result, DriveAccountAuthSession):
+        raise result.required_error()
+    audit.write_audit_log(db, actor_user_id=current.user.id, action=action, target_type='drive_account', target_id=str(result.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    db.commit()
+    db.refresh(result)
+    return _out(result)
 
 
 @router.post('/auth/{session_id}/qrcode/poll', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_qrcode_poll(request: Request, session_id: str, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
-    if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
-    if session.method != "qrcode":
-        raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
-    meta = session.adapter or {}
-    t = str(meta.get("t") or "")
-    ck = str(meta.get("ck") or "")
-    resp = AliyunAdapter.query_qrcode_status(t, ck)
-    if not isinstance(resp, dict) or not resp.get("success"):
-        raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
-    data = resp.get("data") or {}
-    if str(data.get("status") or "") == "CONFIRMED" and str(data.get("refresh_token") or ""):
-        delete_auth_session(session_id)
-        account = db.get(DriveAccount, session.account_id)
-        if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
-        config = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
-        config["refresh_token"] = str(data.get("refresh_token") or "")
-        update_drive_account(db, account.id, config=config)
-        account = probe_drive_account(db, account.id)
-        audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_confirm', target_type='drive_account', target_id=str(account.id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
-        db.commit()
-        db.refresh(account)
-        return _out(account)
-    session.payload.update({"status": str(data.get("status") or ""), "message": str(data.get("message") or "")})
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_poll', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    result = authentication.poll_qrcode(db, session_id)
+    if not isinstance(result, DriveAccountAuthSession):
+        return _finish_auth(request, current, db, result, 'drive_account.auth_qrcode_confirm')
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_qrcode_poll', target_type='drive_account', target_id=str(result.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     raise ApiError(
         code="DRIVE_ACCOUNT_AUTH_PENDING",
         message="扫码未完成",
         http_status=409,
-        detail=json.dumps(
-            {
-                "account_id": session.account_id,
-                "drive_type": session.drive_type,
-                "method": "qrcode",
-                "session_id": session.session_id,
-                "payload": session.payload,
-            },
-            ensure_ascii=False,
-        ),
+        detail=json.dumps(result.status(), ensure_ascii=False),
     )
 
 
 @router.post('/auth/{session_id}/captcha', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_captcha_submit(request: Request, session_id: str, payload: DriveAccountCaptchaSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
-    if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
-    if session.method != "captcha":
-        raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
-    adapter = session.adapter
-    try:
-        adapter.submit_captcha(payload.code)
-    except DriveAuthRequired as exc:
-        delete_auth_session(session_id)
-        new_session = create_auth_session(
-            account_id=session.account_id,
-            drive_type=session.drive_type,
-            method=exc.method,
-            adapter=exc.adapter or adapter,
-            payload=exc.payload,
-        )
-        raise ApiError(
-            code="DRIVE_ACCOUNT_AUTH_REQUIRED",
-            message=exc.message or "需要二次认证",
-            http_status=409,
-            detail=json.dumps(
-                {
-                    "account_id": session.account_id,
-                    "drive_type": session.drive_type,
-                    "method": exc.method,
-                    "session_id": new_session.session_id,
-                    "payload": exc.payload,
-                },
-                ensure_ascii=False,
-            ),
-        )
-    delete_auth_session(session_id)
-    update_drive_account(db, session.account_id, config=adapter.export_runtime_config())
-    account = probe_drive_account(db, session.account_id)
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_captcha', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
-    db.commit()
-    db.refresh(account)
-    return _out(account)
+    result = authentication.submit_code(db, session_id, payload.code, method="captcha")
+    return _finish_auth(request, current, db, result, 'drive_account.auth_captcha')
 
 
 @router.post('/auth/{session_id}/sms/send', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_sms_send(request: Request, session_id: str, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
-    if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
-    if session.method != "sms":
-        raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
-    adapter = session.adapter
-    result = adapter.send_sms()
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_send', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
+    account_id, result = authentication.send_sms(session_id)
+    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_send', target_type='drive_account', target_id=str(account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
     db.commit()
     return result
 
 
 @router.post('/auth/{session_id}/sms/submit', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def post_account_auth_sms_submit(request: Request, session_id: str, payload: DriveAccountSmsSubmitIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    session = get_auth_session(session_id)
-    if session is None:
-        raise not_found("DRIVE_ACCOUNT_AUTH_SESSION_NOT_FOUND", "认证会话已失效")
-    if session.method != "sms":
-        raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
-    adapter = session.adapter
-    adapter.submit_sms(payload.code)
-    delete_auth_session(session_id)
-    config_snapshot = adapter.export_runtime_config()
-    update_drive_account(db, session.account_id, config=config_snapshot)
-    try:
-        account = probe_drive_account(db, session.account_id)
-    except ApiError as exc:
-        # 光鸭当前账号信息接口不稳定，短信登录成功后可能在二次 probe 时误判为仍需短信认证。
-        if exc.code != "DRIVE_ACCOUNT_AUTH_REQUIRED" or str(session.drive_type or "") != "guangya":
-            raise
-        account = db.get(DriveAccount, session.account_id)
-        if account is None:
-            raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "驱动账号不存在")
-        nickname = str(getattr(adapter, "nickname", "") or config_snapshot.get("phone_number") or account.name or "").strip()
-        username = str(config_snapshot.get("phone_number") or nickname).strip()
-        account.runtime_status = "active"
-        account.last_error = None
-        account.probe_fail_count = 0
-        account.profile_json = json.dumps(
-            {
-                "drive_type": str(session.drive_type or ""),
-                "drive_name": str(getattr(adapter, "DRIVE_NAME", session.drive_type) or session.drive_type or ""),
-                "nickname": nickname,
-                "username": username,
-                "used_space": None,
-                "total_space": None,
-                "raw": {"auth_completed": True, "probe_fallback": True},
-            },
-            ensure_ascii=False,
-        )
-    audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.auth_sms_submit', target_type='drive_account', target_id=str(session.account_id), ip=request.client.host if request.client else None, user_agent=request.headers.get('user-agent'), success=True)
-    db.commit()
-    db.refresh(account)
-    return _out(account)
+    result = authentication.submit_code(db, session_id, payload.code, method="sms")
+    return _finish_auth(request, current, db, result, 'drive_account.auth_sms_submit')
 
 
 @router.post('/{account_id}/sign-in', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])

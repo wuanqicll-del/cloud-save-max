@@ -10,7 +10,8 @@ from typing import Any, Callable, Iterable
 from sqlalchemy.orm import Session
 
 from app.extensions.runtime.magic_rename import MagicRename
-from app.services.tmdb_rename import (
+from app.services.drama.numbering import protected_episode, standard_episode
+from app.services.tmdb.rename import (
     TMDB_MODE,
     TmdbMagicRename,
     TmdbPlan,
@@ -43,11 +44,11 @@ def _rule_engine(db: Session | None, task_data: dict[str, Any], *, rule_requires
     return mr
 
 
-def transfer_name(mr: MagicRename, pattern: str, replace: str, name: str) -> str:
+def transfer_name(mr: MagicRename, pattern: str, replace: str, name: str, *, numbered: tuple[int, int] | None = None) -> str:
     """Render a transfer target without numbering an already numbered episode twice."""
-    from app.services.drama_share_consecutive import protected_episode
-
-    if numbered := protected_episode(name, mr):
+    if numbered is None:
+        numbered = protected_episode(name, mr)
+    if numbered:
         season, episode = numbered
         if isinstance(mr, TmdbMagicRename):
             return mr.render_target(name, episode, season=season)
@@ -68,15 +69,13 @@ def build_rename_engine(
     log: Callable[[str], None] | None = None,
 ) -> MagicRename | None:
     """返回重命名引擎；TMDB 模式在数据不可用时把原因写在 plan.fatal_reason 上。"""
-    name_list = [str(raw or "").strip() for raw in (names or []) if str(raw or "").strip()]
     aggregate = bool((task_data.get('extra') or {}).get('aggregate'))
     if get_rename_mode(task_data.get("addition")) != TMDB_MODE:
         engine = _rule_engine(db, task_data, rule_requires_pattern=rule_requires_pattern and not aggregate)
         if engine is not None and aggregate:
             engine._aggregate = True
         return engine
-    from app.services.drama_share_consecutive import standard_episode
-    name_list = [name for name in name_list if not standard_episode(name)]
+    name_list = [name for raw in (names or ()) if (name := str(raw or "").strip()) and not standard_episode(name)]
 
     taskname = str(task_data.get("taskname") or "")
     try:

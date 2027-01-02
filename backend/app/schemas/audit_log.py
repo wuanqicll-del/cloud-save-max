@@ -28,3 +28,16 @@ class AuditLogListOut(BaseModel):
     total: int = 0
     items: list[AuditLogItemOut] = []
 
+
+class AuditLogSchedulerIn(BaseModel):
+    enabled: bool | None = None
+    crontab: str | None = None
+    timezone: str | None = None
+    retention_days: int | None = None
+
+
+class AuditLogSchedulerOut(BaseModel):
+    enabled: bool
+    crontab: str
+    timezone: str
+    retention_days: int

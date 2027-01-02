@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 
-import { getSetupStatus } from '@/api/setup'
+import { getSetupStatus } from '@/features/setup/api'
 
 export const useSetupStore = defineStore('setup', {
   state: () => ({

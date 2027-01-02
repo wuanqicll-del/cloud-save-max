@@ -84,6 +84,7 @@ class ShareValidateIn(BaseModel):
 class ShareValidateItemOut(BaseModel):
     shareurl: str
     ok: bool
+    verified: bool = False
     share_author_name: str | None = None
     message: str | None = None
 

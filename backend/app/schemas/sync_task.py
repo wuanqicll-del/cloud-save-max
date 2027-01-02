@@ -76,6 +76,7 @@ class AggregateRole(BaseModel):
     stage: str | None = None
     status: str | None = None
     message: str | None = None
+    execution_id: int | None = None
     reset_version: str | None = None
     queue_version: str | None = None
 

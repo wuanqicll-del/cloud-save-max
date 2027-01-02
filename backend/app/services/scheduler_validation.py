@@ -58,3 +58,14 @@ def validate_scheduler_setting(crontab: str | None, timezone: str | None) -> tup
         )
 
     return normalized_crontab, normalized_timezone
+
+
+def apply_schedule(setting, *, enabled: bool | None, crontab: str | None, timezone: str | None) -> None:
+    cron, zone = validate_scheduler_setting(
+        crontab if crontab is not None else setting.crontab,
+        timezone if timezone is not None else setting.timezone,
+    )
+    if enabled is not None:
+        setting.enabled = enabled
+    setting.crontab = cron
+    setting.timezone = zone

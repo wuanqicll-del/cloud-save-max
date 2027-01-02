@@ -1,0 +1,26 @@
+.entry-name { display: inline-flex; max-width: 100%; align-items: center; gap: 7px; vertical-align: middle; }
+.entry-name.directory { color: var(--accent); cursor: pointer; }
+.entry-name :deep(svg), .folder-entry :deep(svg) { flex: none; }
+.sort-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-size: 13px; margin-bottom: 8px; }
+.sort-line :deep(.el-select) { width: 132px; }
+.folder-list { min-height: 120px; }
+.folder-entry {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  padding: 12px 2px;
+  border: none;
+  border-bottom: 1px solid var(--panel-border);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.folder-entry:disabled { opacity: 1; color: var(--muted); cursor: default; }
+.folder-entry:enabled:active { background: var(--tint); }
+.folder-entry__body { flex: 1; min-width: 0; display: grid; gap: 5px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.folder-entry__body strong { font-size: 14px; font-weight: 550; color: var(--ink); }
+.folder-entry__meta { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 12px; color: var(--text-secondary); }
+.folder-list__empty { text-align: center; font-size: 13px; padding: 30px 0; color: var(--muted); }

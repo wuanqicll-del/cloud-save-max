@@ -1,43 +1,19 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_permissions
 from app.core.permissions import AUDIT_READ, AUDIT_WRITE
 from app.db.session import get_db
+from app.extensions.runtime.task_scheduler import task_scheduler_manager
 from app.models.audit_log import AuditLog
-from app.models.audit_log_scheduler_setting import AuditLogSchedulerSetting
-from app.schemas.audit_log import AuditLogItemOut, AuditLogListOut
+from app.schemas.audit_log import AuditLogItemOut, AuditLogListOut, AuditLogSchedulerIn, AuditLogSchedulerOut
+from app.services.audit_log_scheduler import get_or_create_audit_log_scheduler_setting, update_audit_log_scheduler_setting
 from app.services.audit_logs import list_audit_logs
 
 
 router = APIRouter()
-
-
-class AuditLogSchedulerIn(BaseModel):
-    enabled: bool | None = None
-    crontab: str | None = None
-    timezone: str | None = None
-    retention_days: int | None = None
-
-
-class AuditLogSchedulerOut(BaseModel):
-    enabled: bool
-    crontab: str
-    timezone: str
-    retention_days: int
-
-
-def _get_or_create_scheduler(db: Session) -> AuditLogSchedulerSetting:
-    setting = db.query(AuditLogSchedulerSetting).first()
-    if not setting:
-        setting = AuditLogSchedulerSetting()
-        db.add(setting)
-        db.commit()
-        db.refresh(setting)
-    return setting
 
 
 @router.get("", response_model=AuditLogListOut, dependencies=[Depends(require_permissions(AUDIT_READ))])
@@ -78,32 +54,13 @@ def delete_all_audit_logs(db: Session = Depends(get_db)):
 
 @router.get("/scheduler", response_model=AuditLogSchedulerOut, dependencies=[Depends(require_permissions(AUDIT_READ))])
 def get_audit_log_scheduler(db: Session = Depends(get_db)):
-    setting = _get_or_create_scheduler(db)
-    return AuditLogSchedulerOut(
-        enabled=setting.enabled,
-        crontab=setting.crontab,
-        timezone=setting.timezone,
-        retention_days=setting.retention_days,
-    )
+    setting = get_or_create_audit_log_scheduler_setting(db)
+    db.commit()
+    return AuditLogSchedulerOut.model_validate(setting, from_attributes=True)
 
 
 @router.patch("/scheduler", response_model=AuditLogSchedulerOut, dependencies=[Depends(require_permissions(AUDIT_WRITE))])
 def update_audit_log_scheduler(payload: AuditLogSchedulerIn, db: Session = Depends(get_db)):
-    setting = _get_or_create_scheduler(db)
-    if payload.enabled is not None:
-        setting.enabled = payload.enabled
-    if payload.crontab is not None:
-        setting.crontab = payload.crontab
-    if payload.timezone is not None:
-        setting.timezone = payload.timezone
-    if payload.retention_days is not None:
-        setting.retention_days = payload.retention_days
-    db.commit()
-    db.refresh(setting)
-    return AuditLogSchedulerOut(
-        enabled=setting.enabled,
-        crontab=setting.crontab,
-        timezone=setting.timezone,
-        retention_days=setting.retention_days,
-    )
-
+    setting = update_audit_log_scheduler_setting(db, **payload.model_dump(exclude_none=True))
+    task_scheduler_manager.commit_setting(db, setting)
+    return AuditLogSchedulerOut.model_validate(setting, from_attributes=True)

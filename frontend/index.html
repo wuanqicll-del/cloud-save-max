@@ -1,10 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>frontend</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>CloudSave MAX · 网盘自动转存</title>
+    <script>
+      (() => {
+        let preference
+        try { preference = localStorage.getItem('themeMode') } catch {}
+        const mode = preference === 'light' || preference === 'dark' ? preference : 'system'
+        const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+        const root = document.documentElement
+        root.dataset.themeMode = mode
+        root.dataset.theme = mode === 'system' ? (systemDark ? 'dark' : 'light') : mode
+        root.style.colorScheme = root.dataset.theme
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

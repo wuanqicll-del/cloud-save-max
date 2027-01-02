@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from heapq import nsmallest
+from itertools import islice
+
 from app.models.task import Task
 from app.models.task_execution import TaskExecution
 
@@ -15,7 +18,7 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
     if execution.status == 'aborted':
         return "", False
     lines = []
-    if execution.status == 'failed':
+    if execution.status == 'failed' and not getattr(execution, '_aggregate_submitted', False):
         reason = str(execution.message or '').strip() or '未知错误'
         if getattr(execution, 'stage', None) == 'aggregate':
             lines.append(aggregate_failure(task.taskname, '转存', reason))
@@ -30,14 +33,14 @@ def build_task_section(task: Task, execution: TaskExecution) -> tuple[str, bool]
     tv_skips = getattr(execution, '_tv_skips', None)
     if tv_skips:
         lines.append(f'⚠️《{task.taskname}》无法确定电视剧集号，已跳过以下文件（按文件名去重，共 {len(tv_skips)} 个）。请检查命名规则：')
-        lines.extend('• ' + ' '.join(name.split())[:100] for name in sorted(tv_skips)[:5])
+        lines.extend('• ' + ' '.join(name.split())[:100] for name in nsmallest(5, tv_skips))
         if len(tv_skips) > 5:
             lines.append(f'另有 {len(tv_skips) - 5} 个未列出')
     skips = getattr(execution, '_tmdb_skips', None)
     if skips:
         title = 'TMDB 对照' if lines else f'⚠️《{task.taskname}》TMDB 对照'
         lines.append(f'{title}跳过 {sum(map(len, skips.values()))} 个文件：')
-        for reason, names in list(skips.items())[:5]:
+        for reason, names in islice(skips.items(), 5):
             sample = ' '.join(min(names).split())[:72]
             lines.append(f'• {reason}（{len(names)} 个）：{sample}')
         if len(skips) > 5:

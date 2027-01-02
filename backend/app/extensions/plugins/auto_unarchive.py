@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import time
+from collections import defaultdict, deque
 
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ class Auto_unarchive:
         if not pattern and not replace:
             return None
         mr = MagicRename()
-        mr.taskname = str(task.get('taskname') or '').strip()
+        mr.set_taskname(str(task.get('taskname') or '').strip())
         mr._resolved_pattern, mr._resolved_replace = mr.magic_regex_conv(pattern, replace)
         return mr
 
@@ -61,7 +62,7 @@ class Auto_unarchive:
         return items
 
     def _extract_jobs(self, account, jobs, checkpoint):
-        waiting = [name for name, job in jobs.items() if not job.get('folder') and not job.get('id')]
+        waiting = deque(name for name, job in jobs.items() if not job.get('folder') and not job.get('id'))
         active = [name for name, job in jobs.items() if not job.get('folder') and job.get('id')]
         deadline = time.monotonic() + 600
 
@@ -75,7 +76,7 @@ class Auto_unarchive:
         while waiting or active:
             while waiting and len(active) < limit:
                 remaining()
-                name = waiting.pop(0)
+                name = waiting.popleft()
                 job = jobs[name]
                 if job.get('submitting'):
                     raise RuntimeError(f'上次解压提交结果未知，请核对夸克任务后重置：{name}')
@@ -125,19 +126,32 @@ class Auto_unarchive:
             if active:
                 time.sleep(min(5, remaining()))
 
+    @staticmethod
+    def _index_names(items):
+        by_name = defaultdict(list)
+        for item in items:
+            name = item.get('file_name')
+            if isinstance(name, str):
+                by_name[name].append(item)
+        return by_name
+
     def extract_batch(self, task, account, target, intent, archives, checkpoint):
         # Persist the remote identities, not a before/after directory difference.
         current = self._listing(account, target)
         jobs = intent.setdefault('unarchive', {})
         plain = {}
         plain_ids = {}
+        current_files = self._index_names(i for i in current if not i.get('dir'))
         for name in intent['names']:
-            matches = [i for i in current if i.get('file_name') == name and not i.get('dir')]
+            matches = current_files.get(name, ())
             if name in jobs and jobs[name].get('verified') and not matches:
                 continue
             if len(matches) != 1 or not matches[0].get('fid'):
                 raise RuntimeError(f'夸克保存目录未确认本批文件：{name}')
             item = matches[0]
+            expected = intent.get('sizes', {}).get(name)
+            if expected and int(item.get('size') or 0) != expected:
+                raise RuntimeError(f'资源盘同名文件大小与转存计划不符，暂不解压：{name}')
             if name not in archives:
                 plain[name] = int(item['size'])
                 plain_ids[name] = str(item['fid'])
@@ -150,9 +164,10 @@ class Auto_unarchive:
         outputs = {}
         occupied = {i.get('file_name'): str(i.get('fid')) for i in current}
         folders = set()
+        archive_ids = {v['fid'] for v in jobs.values()}
         for job in jobs.values():
             folder = job['folder']
-            if folder == target or folder in folders or folder in {v['fid'] for v in jobs.values()}:
+            if folder == target or folder in folders or folder in archive_ids:
                 raise RuntimeError('解压目录与保存位置冲突')
             folders.add(folder)
             if 'outputs' not in job:
@@ -187,8 +202,9 @@ class Auto_unarchive:
         final = self._listing(account, target)
         manifest = {**plain, **{f['name']: f['size'] for f in outputs.values()}}
         expected_ids = {**plain_ids, **{f['name']: fid for fid, f in outputs.items()}}
+        final_by_name = self._index_names(final)
         for name, size in manifest.items():
-            matches = [i for i in final if i.get('file_name') == name]
+            matches = final_by_name.get(name, ())
             if (len(matches) != 1 or str(matches[0].get('fid')) != expected_ids[name] or matches[0].get('dir')
                     or matches[0].get('size') is None or int(matches[0]['size']) != size):
                 raise RuntimeError(f'夸克保存目录尚未确认解压结果：{name}')
@@ -246,14 +262,14 @@ class Auto_unarchive:
                 return task
 
             # 获取待解压节点列表
-            all_zip_nodes = [
+            wait_list = deque(
                 node
                 for node in tree.all_nodes()
                 if node.data
                 and not node.data.get("is_dir")
                 and self.is_archive(node.tag)
-            ]
-            if not all_zip_nodes:
+            )
+            if not wait_list:
                 return task
 
             # 加载重命名规则
@@ -262,7 +278,6 @@ class Auto_unarchive:
             except Exception:
                 mr = None
 
-            wait_list = all_zip_nodes.copy()  # 等待提交队列
             active_tasks = []  # 正在解压队列
             all_move_fids = []
             all_rename_ops = []  # (fid, new_name)
@@ -272,7 +287,7 @@ class Auto_unarchive:
             while wait_list or active_tasks:
 
                 while len(active_tasks) < int(self.max_concurrent) and wait_list:
-                    node = wait_list.pop(0)
+                    node = wait_list.popleft()
                     zip_fid = node.data["fid"]
                     zip_name = node.data["file_name_re"]
                     main_name = os.path.splitext(zip_name)[0]
@@ -292,7 +307,7 @@ class Auto_unarchive:
                     else:
                         logger.warning("  ❌ 提交失败: %s (%s)", zip_name, res.get("message"))
                         if "concurrent" in res.get("message", ""):
-                            wait_list.insert(0, node)
+                            wait_list.appendleft(node)
                             break
                     time.sleep(1)
 

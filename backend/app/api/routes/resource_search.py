@@ -1,22 +1,17 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.schemas.resource_search import ResourceSearchSourceListOut, ResourceSearchSourceUpdateIn
+from app.schemas.resource_search import ResourceSearchSourceListOut, ResourceSearchSourceUpdateIn, ShareAuthorOut
 from app.services import audit
-from app.services.resource_search import cache_clear, get_quark_share_author, list_sources, update_source
+from app.services.resource_search import get_quark_share_author, list_sources, save_source
 
 
 router = APIRouter()
-
-
-class ShareAuthorOut(BaseModel):
-    author_name: str = ""
 
 
 @router.get("/sources", response_model=ResourceSearchSourceListOut, dependencies=[Depends(require_permissions(TASK_READ))])
@@ -39,17 +34,17 @@ def patch_resource_search_source(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ResourceSearchSourceListOut:
-    row = update_source(db, key=key, payload=payload.model_dump(exclude_unset=True))
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="resource_search.source.update",
-        target_type="resource_search_source",
-        target_id=str(row.key),
-        ip=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-    )
-    db.commit()
-    cache_clear()
+    def log_change(source_key: str) -> None:
+        audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="resource_search.source.update",
+            target_type="resource_search_source",
+            target_id=source_key,
+            ip=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        )
+
+    save_source(db, key, payload.model_dump(exclude_unset=True), audit=log_change)
     return ResourceSearchSourceListOut(sources=list_sources(db))
