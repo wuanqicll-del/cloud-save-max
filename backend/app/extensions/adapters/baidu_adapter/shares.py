@@ -102,7 +102,7 @@ class BaiduShares(BaiduClient):
         share_id: int,
         bdstoken: str,
         target_fid: str,
-        max_depth: int = 5,
+        max_depth: int = 32,
     ) -> Tuple[str, List[Dict]]:
         """
         在分享目录树中 BFS 查找 target_fid (fs_id)。
@@ -129,9 +129,15 @@ class BaiduShares(BaiduClient):
                 filename = item.get("server_filename", path.split("/")[-1])
                 queue.append((path, [{"fid": fs_id, "file_name": filename}]))
 
+        visited = set()
         for _ in range(max_depth):
             next_queue: List[Tuple[str, List[Dict]]] = []
             for current_path, current_breadcrumb in queue:
+                if current_path in visited:
+                    continue
+                if len(visited) >= 256:
+                    raise ValueError("分享目录过多，无法核对指定目录，请缩小分享范围")
+                visited.add(current_path)
                 try:
                     items = self._list_shared_directory(current_path, uk, share_id)
                 except Exception as exc:
@@ -263,17 +269,13 @@ class BaiduShares(BaiduClient):
                 path_str, breadcrumb = self._bfs_share_tree(
                     file_list, uk, share_id_num, bdstoken, pdir_fid
                 )
-                if path_str:
-                    remote_path = path_str
-                else:
-                    first_item = file_list[0]
-                    remote_path = self._get_item_path(first_item)
+                if not path_str:
+                    raise ValueError("无法定位分享子目录，请重新选择")
+                remote_path = path_str
                 if fetch_share_full_path:
                     full_path = breadcrumb
             else:
-                logger.warning(f"[Baidu] pdir_fid={pdir_fid} 格式无法识别，使用根目录")
-                first_item = file_list[0]
-                remote_path = self._get_item_path(first_item)
+                raise ValueError("无法识别百度分享目录标识")
 
             # 获取文件列表
             if is_root:
