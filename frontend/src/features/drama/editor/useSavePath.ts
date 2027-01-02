@@ -16,7 +16,7 @@ function normalizeSavepath(value: string) {
   return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
 }
 
-function cleanSavepathBase(savepath: string, taskname: string) {
+function cleanSavepathBase(savepath: string, taskname: string, fallbackCategory: string) {
   const p = normalizeSavepath(savepath)
   if (!p) return ''
   const name = String(taskname || '').trim()
@@ -26,9 +26,9 @@ function cleanSavepathBase(savepath: string, taskname: string) {
   const parts = base.split('/').filter(Boolean)
   const last = String(parts.at(-1) || '')
   if (!last) return p
-  if (last === name) return normalizeSavepath(parts.slice(0, -1).join('/'))
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  if (new RegExp(`^${escaped}\\s*\\(\\d{4}\\)$`).test(last)) {
+  if (last === name || new RegExp(`^${escaped}\\s*\\(\\d{4}\\)$`).test(last)) {
+    if (fallbackCategory && parts.at(-2) === fallbackCategory) return `/${parts.slice(0, -2).join('/')}`
     return normalizeSavepath(parts.slice(0, -1).join('/'))
   }
   return p
@@ -203,7 +203,8 @@ export function useSavePath(
     const firstIdx = new Map<string, number>()
     for (let i = 0; i < pool.length; i += 1) {
       const t = pool[i]
-      const base = cleanSavepathBase(t.savepath, t.taskname)
+      const fallbackCategory = filteredByCat.length ? '' : existingTaskCategory(t)
+      const base = cleanSavepathBase(t.savepath, t.taskname, fallbackCategory)
       if (!base) continue
       counts.set(base, (counts.get(base) || 0) + 1)
       if (!firstIdx.has(base)) firstIdx.set(base, i)
