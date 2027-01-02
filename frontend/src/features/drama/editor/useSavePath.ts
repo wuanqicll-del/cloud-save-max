@@ -17,12 +17,13 @@ function normalizeSavepath(value: string) {
 }
 
 function cleanSavepathBase(savepath: string, taskname: string) {
-  let p = normalizeSavepath(savepath)
+  const p = normalizeSavepath(savepath)
   if (!p) return ''
-  p = p.replace(/\/S\d{1,3}$/i, '')
   const name = String(taskname || '').trim()
   if (!name) return p
-  const parts = p.split('/').filter(Boolean)
+  // 仅在上一级能匹配旧任务名时去掉季目录，否则保留用户的原路径。
+  const base = p.replace(/\/(?:S|Season\s*)\d{1,3}$/i, '')
+  const parts = base.split('/').filter(Boolean)
   const last = String(parts.at(-1) || '')
   if (!last) return p
   if (last === name) return normalizeSavepath(parts.slice(0, -1).join('/'))
