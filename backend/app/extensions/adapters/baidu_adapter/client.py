@@ -6,6 +6,7 @@ import time
 import random
 import logging
 import hashlib
+from html.parser import HTMLParser
 from typing import Dict, List, Optional, Any
 from urllib.parse import urlparse
 
@@ -69,6 +70,51 @@ class PanNode:
     @classmethod
     def url(cls, node: str) -> str:
         return f"{PAN_BAIDU_COM}/{node}"
+
+
+class _SharePageParser(HTMLParser):
+    """只读取页面内的 JSON 数据块，跳过可执行脚本和外部脚本。"""
+
+    def __init__(self):
+        super().__init__()
+        self.share = None
+        self._populated = False
+        self._parts = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "script" or self._populated:
+            return
+        attrs = dict(attrs)
+        mime = (attrs.get("type") or "").split(";", 1)[0].strip().lower()
+        if "src" not in attrs and mime in ("application/json", "text/json"):
+            self._parts = []
+
+    def handle_data(self, data):
+        if self._parts is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag != "script" or self._parts is None:
+            return
+        payload = "".join(self._parts)
+        self._parts = None
+        try:
+            data = json.loads(payload)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(data, dict) or not str(data.get("shareid", "")).isdigit():
+            return
+        if not str(data.get("share_uk") or data.get("uk") or "").isdigit():
+            return
+        files = data.get("file_list")
+        if isinstance(files, dict):
+            files = files.get("list")
+        if isinstance(files, list) and all(
+            isinstance(item, dict) and "fs_id" in item and "server_filename" in item
+            for item in files
+        ):
+            self.share = data
+            self._populated = bool(files)
 
 
 class BaiduClient(BaseCloudDriveAdapter):
@@ -275,16 +321,32 @@ class BaiduClient(BaseCloudDriveAdapter):
 
         # 解析 yunData.setData 或 locals.mset
         match = re.search(r"(?:yunData\.setData|locals\.mset)\((.+?)\);", html)
-        if not match:
-            logger.error("[Baidu] 无法解析分享页面数据")
-            return {}
+        legacy = None
+        if match:
+            try:
+                legacy = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                pass
+            if isinstance(legacy, dict):
+                files = legacy.get("file_list")
+                if isinstance(files, dict):
+                    files = files.get("list")
+                error = str(legacy.get("errno") or legacy.get("error_code") or 0) != "0"
+                if (isinstance(files, list) and files) or error:
+                    return legacy
 
+        parser = _SharePageParser()
         try:
-            shared_data = json.loads(match.group(1))
-            return shared_data
-        except json.JSONDecodeError as e:
-            logger.error(f"[Baidu] 解析分享数据 JSON 失败: {e}")
-            return {}
+            parser.feed(html)
+            parser.close()
+        except (ValueError, AssertionError):
+            pass
+        if parser.share is not None:
+            return parser.share
+        if isinstance(legacy, dict):
+            return legacy
+        logger.error("[Baidu] 无法解析分享页面数据")
+        return {}
 
     def _api_list_shared_paths(
         self,
