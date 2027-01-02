@@ -234,6 +234,18 @@ class PanSouClient:
                     break
                 payload = data.get("data", data)
                 merged = payload.get("merged_by_type") if isinstance(payload, dict) else None
+                # PanSou may omit an empty map, including while sources are still running.
+                if (merged is None and isinstance(payload, dict)
+                        and type(data.get("code")) is int and data["code"] == 0
+                        and type(payload.get("total")) is int and payload["total"] == 0):
+                    sources = payload.get("sources")
+                    failed_states = ("failed", "timed_out", "unreachable", "overloaded")
+                    if isinstance(sources, dict) and sources and all(
+                        isinstance(source, dict) and source.get("state") in failed_states
+                        for source in sources.values()
+                    ):
+                        break
+                    merged = {}
                 if not isinstance(merged, dict):
                     break
             except (requests.RequestException, ValueError):
