@@ -70,26 +70,27 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
             remote_dir = self._resolve_fid_to_path(to_pdir_fid if to_pdir_fid else "0")
 
             # --- 记录转存前目标目录的文件列表 ---
-            before_items = {}  # {fid: file_name}
-            try:
-                before_dir = self.ls_dir(to_pdir_fid if to_pdir_fid else "0")
-                if before_dir.get("code") == 0:
-                    for item in before_dir.get("data", {}).get("list", []):
-                        before_items[item.get("fid", "")] = item.get("file_name", "")
-            except Exception:
-                pass
+            before_dir = self.ls_dir(to_pdir_fid or "0")
+            existing = (before_dir.get("data") or {}).get("list")
+            if (before_dir.get("code") not in (0, "0") or not isinstance(existing, list)
+                    or any(not isinstance(item, dict) or not item.get("fid") for item in existing)):
+                return {"code": 1, "message": "无法核对转存前的目标目录，已停止转存", "data": {}}
+            before_items = {item["fid"] for item in existing}
 
             # 访问分享并获取元数据
-            self._api_access_shared(share_url, passcode)
+            if errno := self._share_access_error(share_url, passcode):
+                return {"code": errno, "message": self._get_error_message(errno), "data": {}}
             shared_data = self._api_shared_paths(share_url)
 
-            if not shared_data:
+            if not shared_data or int(shared_data.get("errno") or shared_data.get("error_code") or 0):
                 return {"code": 1, "message": "无法获取分享信息", "data": {}}
 
             uk = shared_data.get("share_uk") or shared_data.get("uk")
             if uk:
                 uk = int(uk)
             share_id_num = shared_data.get("shareid")
+            if not uk or not share_id_num:
+                return {"code": 1, "message": "分享信息不完整，已停止转存", "data": {}}
             bdstoken = shared_data.get("bdstoken", "")
 
             # 转存文件
