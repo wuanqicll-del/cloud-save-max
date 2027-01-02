@@ -299,7 +299,7 @@ class BaiduClient(BaseCloudDriveAdapter):
         raise ValueError("百度目录分页过多，请选择更小的子目录")
 
     @bounded_listing()
-    def _api_list(self, remotepath: str) -> Dict:
+    def _api_list(self, remotepath: str, *, missing_ok: bool = False) -> Dict:
         """调用文件列表 API"""
 
         url = PanNode.url(PanNode.FILE)
@@ -319,7 +319,13 @@ class BaiduClient(BaseCloudDriveAdapter):
             resp = self._request("POST", url, params=dict(params, page=str(page)))
             if resp.status_code == 429:
                 raise ValueError(self._get_error_message(429))
-            return self._check_response(resp.json())
+            if not resp.ok:
+                raise ValueError(f"百度目录读取失败（HTTP {resp.status_code}）")
+            info = resp.json()
+            # Only an absent parent on the first page confirms a missing path.
+            if missing_ok and page == 1 and int(info.get("errno") or info.get("error_code") or 0) in (-9, 31066):
+                return {"list": []}
+            return self._check_response(info)
 
         return self._list_pages(fetch, int(params["num"]), "path")
 
