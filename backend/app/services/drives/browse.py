@@ -77,11 +77,26 @@ def resolve_drive_directory(adapter, path: str, *, empty_path: str = "") -> tupl
     return fid, [{"fid": by_path[parent], "name": name} for parent, name in zip(parents, segments) if parent in by_path]
 
 
+def _baidu_list_error(reason):
+    # Both exceptions and ls_dir messages can contain the full request URL.
+    if "限流" in str(reason):
+        return bad_request("DRIVE_LIST_FAILED", "百度请求被限流，请稍后重试")
+    if "分页" in str(reason):
+        return bad_request("DRIVE_LIST_FAILED", "百度目录分页不完整，请稍后重试")
+    return bad_request("DRIVE_LIST_FAILED", "百度目录读取失败，请稍后重试")
+
+
 def browse_drive(payload: DriveBrowseIn, db: Session):
     payload.account_name, drive_type = resolve_account(db, payload.account_name, payload.shareurl)
     adapter = drive_adapter(db, payload.account_name, payload.shareurl)
     dir_path = str(payload.dir_path or "").strip() or "/"
-    pdir_fid, parents = resolve_drive_directory(adapter, dir_path)
+    try:
+        pdir_fid, parents = resolve_drive_directory(adapter, dir_path)
+        listing = adapter.ls_dir(str(pdir_fid), max_items=payload.max_items) if pdir_fid else None
+    except Exception as exc:
+        if drive_type != "baidu":
+            raise
+        raise _baidu_list_error(exc) from exc
     paths = [DriveBrowsePathOut(**parent) for parent in parents]
     if not pdir_fid:
         return DriveBrowseOut(
@@ -94,7 +109,12 @@ def browse_drive(payload: DriveBrowseIn, db: Session):
             paths=paths,
         )
 
-    listing = adapter.ls_dir(str(pdir_fid), max_items=payload.max_items)
+    if drive_type == "baidu":
+        data = listing.get("data") if isinstance(listing, dict) else None
+        if (not isinstance(data, dict) or not isinstance(data.get("list"), list)
+                or listing.get("code") not in (0, "0")):
+            message = listing.get("message") if isinstance(listing, dict) else None
+            raise _baidu_list_error(message)
     raw_items = (((listing or {}).get("data") or {}).get("list")) or []
     items: list[DriveBrowseItemOut] = []
     for raw in raw_items[: payload.max_items]:

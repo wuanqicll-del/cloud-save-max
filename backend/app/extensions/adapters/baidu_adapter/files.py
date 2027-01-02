@@ -205,7 +205,7 @@ class BaiduFiles(BaiduAccount):
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         """根据路径获取文件 ID"""
         if not self._session:
-            return []
+            raise RuntimeError("百度网盘客户端未初始化")
 
         results = []
         for path in file_paths:
@@ -217,17 +217,11 @@ class BaiduFiles(BaiduAccount):
             if not path.startswith("/"):
                 path = "/" + path
 
-            try:
-                parent_path = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-                target_name = path.rstrip("/").split("/")[-1]
-                info = self._api_list(parent_path)
-
-                for item in info.get("list", []):
-                    item_path = item.get("path", "")
-                    if item_path.split("/")[-1] == target_name:
-                        results.append({"file_path": path, "fid": path})
-                        break
-            except Exception:
-                pass
+            parent_path, _, target_name = path.rstrip("/").rpartition("/")
+            info = self._api_list(parent_path or "/", missing_ok=bool(parent_path))
+            for item in info["list"]:
+                if item["path"].split("/")[-1] == target_name:
+                    results.append({"file_path": path, "fid": path})
+                    break
 
         return results
