@@ -8,6 +8,10 @@ from collections import defaultdict, deque
 logger = logging.getLogger(__name__)
 
 
+class _IncompleteListing(RuntimeError):
+    pass
+
+
 class Auto_unarchive:
     default_config = {
         "tips_": "自动云解压(zip|rar|7z)到保存目录，在任务插件选项中启用，该功能需SVIP支持",
@@ -58,8 +62,48 @@ class Auto_unarchive:
             raise RuntimeError('无法核对夸克解压目录')
         total = (response.get('metadata') or {}).get('_total')
         if total is not None and int(total) != len(items):
-            raise RuntimeError('夸克解压目录返回不完整')
+            raise _IncompleteListing('夸克解压目录返回不完整')
         return items
+
+    def _confirmed_listing(self, account, folder, deadline, check):
+        while True:
+            try:
+                items = self._listing(account, folder)
+                issue = check(items)
+                if not issue:
+                    return items
+            except _IncompleteListing as exc:
+                issue = str(exc)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(3, remaining))
+            if time.monotonic() >= deadline:
+                break
+        raise RuntimeError(f'夸克解压核对超时，已保留原包：{issue}')
+
+    @staticmethod
+    def _folder_issue(items):
+        if not items:
+            return '解压目录为空'
+        if any(i.get('dir') for i in items):
+            raise RuntimeError('解压目录含子目录，已保留原包')
+        if any(not i.get('fid') or not i.get('file_name') or i.get('size') is None for i in items):
+            return '解压文件信息不完整'
+
+    def _manifest_issue(self, items, manifest, expected_ids):
+        by_name = self._index_names(items)
+        for name, size in manifest.items():
+            matches = by_name.get(name)
+            if not matches:
+                return f'保存目录中未找到文件：{name}'
+            if len(matches) != 1 or matches[0].get('dir'):
+                return f'保存目录同名冲突：{name}'
+            item = matches[0]
+            if str(item.get('fid')) != expected_ids[name]:
+                return f'文件 ID 不一致：{name}'
+            if item.get('size') is None or int(item['size']) != size:
+                return f'文件大小不一致：{name}（预期 {size}，实际 {item.get("size")}）'
 
     def _extract_jobs(self, account, jobs, checkpoint):
         waiting = deque(name for name, job in jobs.items() if not job.get('folder') and not job.get('id'))
@@ -160,6 +204,8 @@ class Auto_unarchive:
             if jobs.setdefault(name, {'fid': fid})['fid'] != fid:
                 raise RuntimeError(f'原压缩包已变化：{name}')
         self._extract_jobs(account, jobs, checkpoint)
+        # Share one visibility window across the batch; never replay cloud writes while polling.
+        deadline = time.monotonic() + 60
         mr = self._renamer(task)
         outputs = {}
         occupied = {i.get('file_name'): str(i.get('fid')) for i in current}
@@ -171,15 +217,13 @@ class Auto_unarchive:
                 raise RuntimeError('解压目录与保存位置冲突')
             folders.add(folder)
             if 'outputs' not in job:
-                items = self._listing(account, folder)
-                if not items or any(i.get('dir') or not i.get('fid') or not i.get('file_name') for i in items):
-                    raise RuntimeError('解压目录为空、含子目录或文件信息不完整，已保留原包')
+                items = self._confirmed_listing(account, folder, deadline, self._folder_issue)
                 files = []
                 for item in items:
                     src = item['file_name']
                     dst = (mr.sub(mr._resolved_pattern, mr._resolved_replace, src) if mr else None) or src
                     if (self.is_archive(src) or self.is_archive(dst) or dst.strip() != dst or dst in ('.', '..')
-                            or '/' in dst or '\\' in dst or item.get('size') is None):
+                            or '/' in dst or '\\' in dst):
                         raise RuntimeError(f'无法安全传输解压文件：{src}')
                     files.append(dict(fid=str(item['fid']), src=src, name=dst, size=int(item['size'])))
                 job['outputs'] = files
@@ -199,15 +243,10 @@ class Auto_unarchive:
             name = saved[fid]['file_name'] if fid in saved else f['src']
             if name != f['name'] and (name != f['src'] or account.rename(fid, f['name']).get('code') != 0):
                 raise RuntimeError(f'夸克解压文件重命名失败：{f["name"]}')
-        final = self._listing(account, target)
         manifest = {**plain, **{f['name']: f['size'] for f in outputs.values()}}
         expected_ids = {**plain_ids, **{f['name']: fid for fid, f in outputs.items()}}
-        final_by_name = self._index_names(final)
-        for name, size in manifest.items():
-            matches = final_by_name.get(name, ())
-            if (len(matches) != 1 or str(matches[0].get('fid')) != expected_ids[name] or matches[0].get('dir')
-                    or matches[0].get('size') is None or int(matches[0]['size']) != size):
-                raise RuntimeError(f'夸克保存目录尚未确认解压结果：{name}')
+        final = self._confirmed_listing(account, target, deadline,
+                                        lambda items: self._manifest_issue(items, manifest, expected_ids))
         # A previous cleanup may have finished before the transfer checkpoint was committed.
         if intent.get('cleanup_done'):
             return manifest
