@@ -6,8 +6,6 @@ on:
     paths-ignore:
       - '*.md'
       - 'assets/**'
-  pull_request:
-    branches: [ main ]
 
 jobs:
   build:
