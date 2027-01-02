@@ -261,6 +261,7 @@ export function useSavePath(
     const key = `${mt}:${id}`
     const detail = saveAuto.tmdbDetailCache[key]
     if (!detail) return name
+    if (mt === 'movie') return appendYearSuffix(name, yearFromTmdbDetail(mt, detail))
     const seasons = Array.isArray(detail?.seasons) ? detail.seasons : []
     const validSeasons = seasons.filter((s: any) => s && Number(s.season_number) > 0)
     const last = validSeasons.slice(-1)[0]
