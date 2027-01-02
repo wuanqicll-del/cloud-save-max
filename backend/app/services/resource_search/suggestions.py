@@ -211,8 +211,9 @@ def fetch_task_suggestions(
             with ThreadPoolExecutor(max_workers=2) as executor:
                 cs_future = executor.submit(cs_search) if cs_enabled else None
                 pending = {cs_future} if cs_future else set()
-                if server:
-                    batches = PanSouClient(server).search_batches(
+                pansou = PanSouClient(server) if server else None
+                if pansou:
+                    batches = pansou.search_batches(
                         keyword.lower(), refresh=deep == 1, drive_type=dt_filter,
                         aggregate=aggregate, recheck_delay_seconds=recheck_delay, cancelled=flight,
                     )
@@ -235,7 +236,7 @@ def fetch_task_suggestions(
                             flight.batches.append(items)
                             _search_cache_lock.notify_all()
                         deliver(items)
-            complete = not flight.failed and not flight.is_set()
+            complete = not flight.failed and not flight.is_set() and not (pansou and pansou.has_pending_sources)
         finally:
             with _search_cache_lock:
                 if _search_flights.get(cache_key) is flight:
