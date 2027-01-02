@@ -83,7 +83,8 @@ class UCAdapter(BaseCloudDriveAdapter):
             del kwargs["headers"]
 
         try:
-            response = requests.request(method, url, headers=headers, timeout=30, **kwargs)
+            timeout = min(30, kwargs.pop('timeout', None) or 30)
+            response = requests.request(method, url, headers=headers, timeout=timeout, **kwargs)
             return response
         except Exception as e:
             logger.error(f"[UC] 请求失败: {e}")
@@ -342,7 +343,7 @@ class UCAdapter(BaseCloudDriveAdapter):
             logger.error(f"[UC] 转存失败: {e}")
             return {"code": 1, "message": f"转存失败: {e}", "data": {}}
 
-    def unarchive(self, fid: str, to_pdir_fid: str) -> Dict:
+    def unarchive(self, fid: str, to_pdir_fid: str, *, timeout=None) -> Dict:
         url = f"{self.BASE_URL}/1/clouddrive/archive/unarchive"
         params = {
             "pr": "UCBrowser",
@@ -362,13 +363,13 @@ class UCAdapter(BaseCloudDriveAdapter):
             "to_pdir_fid": to_pdir_fid,
         }
         try:
-            response = self._send_request("POST", url, json=payload, params=params)
+            response = self._send_request("POST", url, json=payload, params=params, timeout=timeout)
             return self._safe_json(response)
         except Exception as e:
             logger.error(f"[UC] 解压失败: {e}")
             return {"status": 500, "code": 1, "message": f"解压失败: {e}", "data": {}}
 
-    def query_task(self, task_id: str) -> Dict:
+    def query_task(self, task_id: str, *, poll_once: bool = False, timeout=None) -> Dict:
         """查询任务状态"""
         retry_index = 0
         max_retries = 60
@@ -385,7 +386,7 @@ class UCAdapter(BaseCloudDriveAdapter):
             }
 
             try:
-                response = self._send_request("GET", url, params=params)
+                response = self._send_request("GET", url, params=params, timeout=timeout)
                 result = self._safe_json(response)
 
                 # 检查容量限制错误
@@ -394,7 +395,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                     logger.error("[UC] 网盘容量不足")
                     return {"status": 400, "code": 1, "message": "UC网盘容量不足，请清理空间后重试", "data": {"status": -1}}
 
-                if result.get("status") != 200:
+                if result.get("status") != 200 or poll_once:
                     return result
 
                 task_status = result.get("data", {}).get("status")
