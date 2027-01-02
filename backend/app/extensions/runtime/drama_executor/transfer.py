@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Callable, TypeVar
@@ -76,7 +77,7 @@ class DriveTransfer:
             action=action,
             fn=fn,
             validate=validate,
-            # 百度改名会改变路径标识，重试前必须先回读目录。
+            # A Baidu rename invalidates its path identifier; verify before replaying it.
             attempts=1 if action == "rename" and getattr(self.adapter, "DRIVE_TYPE", "") == "baidu"
             else int(getattr(settings, "drama_runtime_retry_max_attempts", 3) or 3),
             backoff_seconds=float(getattr(settings, "drama_runtime_retry_backoff_seconds", 1.0) or 1.0),
@@ -300,11 +301,9 @@ class DriveTransfer:
         if getattr(self.adapter, "DRIVE_TYPE", "") != "baidu":
             return "done" if current and not _is_dir(current) and _get_name(current) == target else "retry"
 
-        # 百度用完整路径作为 fid。只有原文件仍在且新路径未被占用时才可再次改名。
+        # Only an unchanged source and a vacant destination permit another move.
         root = PurePosixPath(dest_fid)
-        if (not root.is_absolute() or PurePosixPath(fid).parent != root
-                or PurePosixPath(fid).name != origin or PurePosixPath(target).name != target
-                or target in (".", "..") or not size or size <= 0):
+        if not size or size <= 0:
             return "unknown"
         renamed = entries.get(str(root / target))
         if (current and not renamed and not _is_dir(current)
@@ -315,8 +314,9 @@ class DriveTransfer:
             return "done"
         return "unknown"
 
-    def rename_files(self, *, saved_fids: list[str], plan: list[DramaPlanItem], dest_root_fid: str) -> None:
+    def rename_files(self, *, saved_fids: list[str], plan: list[DramaPlanItem], dest_root_fid: str) -> list[str]:
         dest_root_fid = str(dest_root_fid or "").strip()
+        baidu = getattr(self.adapter, 'DRIVE_TYPE', '') == 'baidu'
         attempted: list[tuple[str, str, str, int | None]] = []
         failed: set[str] = set()
 
@@ -328,13 +328,28 @@ class DriveTransfer:
             target = str(entry.target_name or "")
             if not origin or not target or origin == target:
                 continue
+            if baidu:
+                path = PurePosixPath(fid)
+                if (not path.is_absolute() or path.parent != PurePosixPath(dest_root_fid)
+                        or PurePosixPath(target).name != target or target in ('.', '..')):
+                    raise RuntimeError('百度改名路径与保存目录不符，已停止重命名')
+                if path.name != origin:
+                    from app.extensions.adapters.baidu_adapter import saved_name_key
+
+                    if not saved_name_key(origin) or saved_name_key(origin) != saved_name_key(path.name):
+                        raise RuntimeError('百度转存后的文件名与原文件不符，已停止重命名')
+                    origin = path.name
+                    if origin == target:
+                        continue
             attempted.append((fid, origin, target, entry.size))
+
+        for fid, origin, target, _ in attempted:
             self.line(f"重命名：{origin} → {target}")
             if not self._rename_one(fid=fid, origin=origin, target=target):
                 failed.add(fid)
 
         if not attempted or not dest_root_fid:
-            return
+            return saved_fids
 
         try:
             entries = self._destination_entries(dest_root_fid)
@@ -342,42 +357,49 @@ class DriveTransfer:
             self.line(f"INFO: 重命名校验失败，无法读取目标目录 err={str(exc).strip() or type(exc).__name__}")
             entries = {}
 
-        need_retry: list[tuple[str, str, str]] = []
-        for fid, origin, target, size in attempted:
-            state = self._rename_state(entries, dest_root_fid, fid, origin, target, size)
-            if state == "retry":
-                need_retry.append((fid, origin, target))
-            elif state == "unknown":
-                self.line(f"百度重命名结果未确认，跳过重试：{origin} → {target}")
+        def states(rows):
+            return [self._rename_state(rows, dest_root_fid, *item) for item in attempted]
+
+        initial = states(entries)
+        need_retry = [item for item, state in zip(attempted, initial) if state == 'retry']
+        if baidu and any(state != 'done' for state in initial):
+            # Two independent listings must agree before a path can be reused.
+            time.sleep(1)
+            try:
+                entries = self._destination_entries(dest_root_fid)
+            except Exception as exc:
+                raise RuntimeError('百度重命名结果未确认，请重新核对保存目录') from exc
+            need_retry = [item for item in need_retry if self._rename_state(entries, dest_root_fid, *item) == 'retry']
 
         retry_success = 0
         retry_failed = 0
         if need_retry:
             self.line(f"二次校验：待重试 {len(need_retry)}/{len(attempted)}")
-            for fid, origin, target in need_retry:
+            for fid, origin, target, _ in need_retry:
                 self.line(f"重试重命名：{origin} → {target}")
                 if self._rename_one(fid=fid, origin=origin, target=target):
                     retry_success += 1
                 else:
                     retry_failed += 1
 
-        final_ok = 0
-        final_failed = 0
         try:
-            entries = self._destination_entries(dest_root_fid)
-            for fid, origin, target, size in attempted:
-                if self._rename_state(entries, dest_root_fid, fid, origin, target, size) == "done":
-                    final_ok += 1
-                else:
-                    final_failed += 1
-        except Exception:
-            if getattr(self.adapter, "DRIVE_TYPE", "") == "baidu":
-                raise RuntimeError("百度重命名结果未确认，请重新核对保存目录")
+            if baidu and need_retry:
+                time.sleep(1)
+            if not baidu or need_retry:
+                entries = self._destination_entries(dest_root_fid)
+            final_ok = states(entries).count('done')
+        except Exception as exc:
+            if baidu:
+                raise RuntimeError("百度重命名结果未确认，请重新核对保存目录") from exc
             final_ok = len(attempted) - len(failed)
-            final_failed = len(failed)
+        final_failed = len(attempted) - final_ok
 
         self.line(
             f"重命名摘要: total={len(attempted)} ok={final_ok} failed={final_failed} retry_ok={retry_success} retry_failed={retry_failed}"
         )
         if final_failed:
             raise RuntimeError('重命名未全部成功，已停止后续批次')
+        if baidu:
+            renamed = {fid: str(PurePosixPath(dest_root_fid) / target) for fid, _, target, _ in attempted}
+            return [renamed.get(fid, fid) for fid in saved_fids]
+        return saved_fids

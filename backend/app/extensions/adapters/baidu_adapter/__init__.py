@@ -27,6 +27,10 @@ from .shares import BaiduShares
 logger = logging.getLogger(__name__)
 
 
+def saved_name_key(name: str) -> str:
+    return re.sub(r'[^\w\s.]', '', name)
+
+
 class BaiduAdapter(BaiduFiles, BaiduShares):
     """百度网盘适配器"""
 
@@ -109,7 +113,7 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                         fid = item.get("fid", "")
                         fname = item.get("file_name", "")
                         # 只记录新增的文件（不在转存前的 fid 列表中）
-                        if fid and fid not in before_items:
+                        if fid and fid not in before_items and not item.get('dir'):
                             name_to_new_fid[fname] = fid
             except Exception as e:
                 logger.error(f"[Baidu] 转存后获取目录失败: {e}")
@@ -122,19 +126,12 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                     if new_fid:
                         saved_fids.append(new_fid)
                     else:
-                        # 如果按文件名找不到，可能是文件名有特殊字符被改变
-                        # 尝试模糊匹配（去除特殊字符后比较）
-                        fname_clean = re.sub(r'[^\w\s\.]', '', fname)
-                        found = False
-                        for k, v in name_to_new_fid.items():
-                            k_clean = re.sub(r'[^\w\s\.]', '', k)
-                            if fname_clean == k_clean:
-                                saved_fids.append(v)
-                                found = True
-                                break
-                        if not found:
-                            logger.warning(f"[Baidu] 未找到文件 '{fname}' 的新 fid")
-                            saved_fids.append("")  # 占位，保持索引对齐
+                        # Never pick an arbitrary path when sanitization collapses names.
+                        key = saved_name_key(fname)
+                        matches = [v for k, v in name_to_new_fid.items() if key and saved_name_key(k) == key]
+                        if len(matches) != 1:
+                            logger.warning(f"[Baidu] 无法唯一确定文件 '{fname}' 的新路径")
+                        saved_fids.append(matches[0] if len(matches) == 1 else "")
             else:
                 # 兼容旧调用方式：直接返回新增文件的 fid 列表
                 saved_fids = list(name_to_new_fid.values())

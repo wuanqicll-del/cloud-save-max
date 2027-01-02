@@ -283,7 +283,7 @@ class DramaTaskExecutor:
                 saved_fids = self.drive.save_files(pwd_id=str(pwd_id), stoken=str(stoken),
                                                        dest_root_fid=dest_root_fid, plan=plan)
                 self.drive.set_stage('rename')
-                self.drive.rename_files(saved_fids=saved_fids, plan=plan, dest_root_fid=dest_root_fid)
+                saved_fids = self.drive.rename_files(saved_fids=saved_fids, plan=plan, dest_root_fid=dest_root_fid)
                 for item, saved_fid in zip(plan, saved_fids):
                     self.transfer_count += 1
                     if not batch:
