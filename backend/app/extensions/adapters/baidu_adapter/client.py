@@ -484,10 +484,4 @@ class BaiduClient(BaseCloudDriveAdapter):
         headers["Referer"] = shared_url
 
         resp = self._request("POST", url, params=params, headers=headers, data=data)
-        info = resp.json()
-
-        # 处理嵌套错误码
-        if info.get("info") and info["info"][0].get("errno"):
-            info["errno"] = info["info"][0]["errno"]
-
-        return self._check_response(info)
+        return resp.json()

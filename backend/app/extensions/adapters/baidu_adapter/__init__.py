@@ -103,6 +103,23 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                 remote_dir, fs_ids, uk, share_id_num, bdstoken, share_url
             )
 
+            # 优先保留整批错误码，并汇总各文件的失败原因。
+            items = result.get("info")
+            rows = [result, *items] if isinstance(items, list) else [result]
+            errors = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    errno = int(row.get("errno") or 0) or int(row.get("error_code") or 0)
+                except (TypeError, ValueError):
+                    errno = 1  # 解析异常时不回显原始字段
+                if errno:
+                    errors[errno] = self._get_error_message(errno)
+            if errors:
+                logger.error("[Baidu] 转存失败: %s", errors)
+                return {"code": next(iter(errors)), "message": "，".join(errors.values()), "data": {}}
+
             # --- 转存后列目录，按文件名建立新 fid 映射 ---
             time.sleep(5)
             name_to_new_fid = {}  # {file_name: new_fid}
@@ -136,23 +153,15 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                 # 兼容旧调用方式：直接返回新增文件的 fid 列表
                 saved_fids = list(name_to_new_fid.values())
 
-            if result.get("errno") == 0 or not result.get("errno"):
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {
-                        "task_id": f"baidu_sync_{share_id}",
-                        "save_as_top_fids": saved_fids,
-                        "_sync": True,
-                    },
-                }
-            else:
-                errno = result.get("errno", 1)
-                return {
-                    "code": errno,
-                    "message": self._get_error_message(errno),
-                    "data": {},
-                }
+            return {
+                "code": 0,
+                "message": "success",
+                "data": {
+                    "task_id": f"baidu_sync_{share_id}",
+                    "save_as_top_fids": saved_fids,
+                    "_sync": True,
+                },
+            }
 
         except Exception as e:
             error_msg = str(e)
