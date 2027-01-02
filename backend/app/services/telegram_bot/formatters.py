@@ -504,7 +504,7 @@ def tmdb_loading_message(keyword: str, *, replace_mode: bool = False) -> str:
                 f"操作: {mode_text}",
                 "",
                 "正在搜索 TMDB 并整理影视信息。",
-                "选中条目后可按标准标题继续搜索资源。",
+                "选择条目后仍按原关键词搜索资源。",
             ]
         )
     )
@@ -545,7 +545,7 @@ def tmdb_results_message(keyword: str, payload: dict[str, Any], *, page: int, pa
     if bind_mode:
         lines.append("👇 选择条目后会自动回填到任务草稿")
     else:
-        lines.append("👇 可先选择 TMDB 自动继续搜资源，也可跳过直接按原关键词搜索")
+        lines.append("👇 选择或跳过 TMDB，均按原关键词搜索资源")
     return truncate("\n".join(lines))
 
 

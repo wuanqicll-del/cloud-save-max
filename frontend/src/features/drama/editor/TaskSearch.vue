@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import CloudIcon from '@/components/CloudIcon.vue'
 import { detectDriveTypeByUrl } from '@/features/drives/driveType'
-import { sanitizeSuggestionQuery } from './dramaForm'
 import type { SharerCommand } from './useSharers'
 import type { SearchProps, TaskSuggestionItemExt } from './useTaskSuggestions'
 import { useTaskSuggestions } from './useTaskSuggestions'
@@ -69,7 +68,7 @@ defineExpose({ reset, markPreferred, hideBlockedSuggestions })
     <el-input v-model="state.taskname" placeholder="输入剧名，搜索网盘资源" @focus="showSuggestions" @blur="hideSuggestionsLater">
       <template #append>
         <el-button
-          :disabled="sanitizeSuggestionQuery(state.taskname).length < 2"
+          :disabled="state.taskname.trim().length < 2"
           :loading="taskSuggestions.loading"
           @mousedown.prevent
           @click="searchSuggestions"

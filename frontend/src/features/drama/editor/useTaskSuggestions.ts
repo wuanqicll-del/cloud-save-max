@@ -2,7 +2,6 @@ import { validateShareLinksStream } from '@/features/search/shares'
 import { fetchTaskSuggestions } from '@/features/search/resources'
 import type { SuggestionFilter, TaskSuggestionItem } from '@/features/search/resources'
 import { detectDriveTypeByUrl } from '@/features/drives/driveType'
-import { sanitizeSuggestionQuery } from './dramaForm'
 import type { DramaForm } from './dramaForm'
 import type { useSharers } from './useSharers'
 
@@ -146,7 +145,7 @@ export function useTaskSuggestions(props: SearchProps) {
 
   async function searchSuggestions() {
     if (!props.visible || taskSuggestions.loading) return
-    const q = sanitizeSuggestionQuery(state.taskname)
+    const q = state.taskname.trim()
     if (q.length < 2) return
     if (!state.aggregate && !state.account_choice) {
       ElMessage.warning('请先选择使用的账号')

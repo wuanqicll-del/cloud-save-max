@@ -67,7 +67,6 @@ class AiredProgress:
     tmdb_id: int | None = None
     season: int | None = None
     episode: int | None = None
-    names: tuple[str, ...] = ()
 
     def reached(self, season, episode) -> bool:
         return bool(self.season and self.episode and season and episode
@@ -90,8 +89,7 @@ def load_aired_progress(db, task, *, cached=None) -> AiredProgress:
     if not detail:
         return AiredProgress(tid)
     season, episode, _ = resolve_tmdb_latest_aired_episode(detail)
-    names = (str(detail.get(key) or '').strip() for key in ('name', 'original_name'))
-    return AiredProgress(tid, season, episode, tuple(dict.fromkeys(n for n in names if n)))
+    return AiredProgress(tid, season, episode)
 
 
 def resolve_saved_latest_episode_from_snapshot(

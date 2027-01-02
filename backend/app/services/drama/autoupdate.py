@@ -78,25 +78,22 @@ def preferred_authors(db, task) -> set[str]:
     return sharer_names(db, 'preferred_sharers')
 
 
-def _search_candidates(db, names, drive, aggregate, addition, outcome):
+def _search_candidates(db, taskname, drive, aggregate, addition, outcome):
     options = {key: str(addition.get(key) or '').strip() for key in (
         'search_filter', 'search_exclude', 'search_date_from', 'search_filter_mode', 'search_exclude_mode',
     )}
+    items, changed, _ = fetch_task_suggestions(db, keyword=taskname, deep=1, drive_type=drive,
+                                               aggregate=aggregate, outcome=outcome, **options)
+    if changed:
+        # Release the search provider's SQLite write lock before walking remote folders.
+        db.commit()
     by_url = {}
-    for keyword in names:
-        if not keyword:
+    for item in items or []:
+        if not isinstance(item, dict):
             continue
-        items, changed, _ = fetch_task_suggestions(db, keyword=keyword, deep=1, drive_type=drive,
-                                                   aggregate=aggregate, outcome=outcome, **options)
-        if changed:
-            # Release the search provider's SQLite write lock before walking remote folders.
-            db.commit()
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            url = str(item.get('shareurl') or '').strip()
-            if url and url not in by_url and AdapterRegistry.detect_drive_type(url) == drive:
-                by_url[url] = dict(item, shareurl=url)
+        url = str(item.get('shareurl') or '').strip()
+        if url and url not in by_url and AdapterRegistry.detect_drive_type(url) == drive:
+            by_url[url] = dict(item, shareurl=url)
     return by_url
 
 
@@ -114,10 +111,9 @@ def collect_alternatives(db, task, planner: EpisodePlanner, *, progress, additio
         return
 
     drive = _pick_drive_type(db, task)
-    names = progress.names or [str(task.taskname or '').strip()]
     log('自动换链：收集其他资源，补齐缺集及更高档位')
     outcome = SearchOutcome()
-    candidates = _search_candidates(db, names, drive, bool(batch), addition, outcome)
+    candidates = _search_candidates(db, task.taskname, drive, bool(batch), addition, outcome)
     if outcome.error:
         if not outcome.responded:
             log(f'自动换链：{outcome.error}')

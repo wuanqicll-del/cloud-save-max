@@ -115,7 +115,7 @@ def _start_replacement_search(
             "task_type": str(ctx.get("task_type") or ""),
             "tmdb_id": int(item.get("tmdb_id") or 0),
             "tmdb_media_type": str(item.get("tmdb_media_type") or ""),
-            "tmdb_title": str(item.get("taskname") or ""),
+            "taskname": str(item.get("taskname") or ""),
         },
         last_message_id=message_id,
     )

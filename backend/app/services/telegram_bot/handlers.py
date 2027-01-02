@@ -112,9 +112,7 @@ class TelegramBotHandler:
     def _show_search_prompt(self, db: Session, chat_id: int, *, replace_task_id: int | None = None, message_id: int | None = None) -> None:
         current = load_session_data(db, chat_id=chat_id, user_id=self.config.user_id)
         current_ctx = dict(current.context or {})
-        text = "请输入搜索关键字。" if replace_task_id is None else f"请输入要为任务 #{replace_task_id} 搜索的新资源关键字。"
-        if int(current_ctx.get("tmdb_id") or 0) > 0 and str(current_ctx.get("tmdb_media_type") or "").strip():
-            text += f"\n\n当前已绑定 TMDB: {current_ctx.get('tmdb_media_type')} #{current_ctx.get('tmdb_id')}，输入后会优先按该 TMDB 标准标题搜索资源。"
+        text = "请输入搜索关键字。" if replace_task_id is None else f"回复「搜索」按任务 #{replace_task_id} 的名称查找资源，或直接发送分享链接。"
         mid = self._edit_or_send(
             chat_id,
             text,
@@ -133,7 +131,6 @@ class TelegramBotHandler:
                 "task_type": str(current_ctx.get("task_type") or ""),
                 "tmdb_id": int(current_ctx.get("tmdb_id") or 0),
                 "tmdb_media_type": str(current_ctx.get("tmdb_media_type") or ""),
-                "tmdb_title": str(current_ctx.get("tmdb_title") or ""),
             },
             last_message_id=mid,
         )

@@ -40,20 +40,6 @@ def _tmdb_display_date(item: dict[str, Any]) -> str:
     return str(item.get("first_air_date") or "").strip()
 
 
-def _tmdb_year(item: dict[str, Any]) -> str:
-    raw = _tmdb_display_date(item)
-    return raw[:4] if len(raw) >= 4 else ""
-
-
-def _tmdb_standard_keyword(item: dict[str, Any]) -> str:
-    title = _tmdb_display_title(item)
-    year = _tmdb_year(item)
-    media_type = str(item.get("media_type") or "").strip().lower()
-    if media_type == "movie" and title and year:
-        return f"{title} {year}"
-    return title
-
-
 def _tv_progress_text(detail: dict[str, Any]) -> str:
     if not isinstance(detail, dict) or not detail:
         return ""
@@ -155,7 +141,6 @@ def tmdb_result(db: Session, item: dict[str, Any], configured: bool) -> dict[str
             episode_weekdays = []
     row["display_title"] = _tmdb_display_title(row)
     row["display_date"] = _tmdb_display_date(row)
-    row["standard_keyword"] = _tmdb_standard_keyword(row)
     row["detail"] = detail_data
     row["progress_text"] = _tv_progress_text(detail_data) if mt == "tv" else ""
     row["update_weekdays"] = update_weekdays
@@ -199,15 +184,14 @@ def run_search_resources(
     db: Session,
     chat_id: int,
     *,
-    input_keyword: str,
-    resource_keyword: str,
+    keyword: str,
     replace_task_id: int | None,
     message_id: int | None,
     selected_tmdb: dict[str, Any] | None = None,
 ) -> None:
     loading_mid = bot._edit_or_send(
         chat_id,
-        search_loading_message(resource_keyword, replace_mode=bool(replace_task_id)),
+        search_loading_message(keyword, replace_mode=bool(replace_task_id)),
         message_id=message_id,
         reply_markup=keyboard([[button("✖️ 取消", "cancel"), button("🏠 首页", "home")]]),
     )
@@ -223,7 +207,7 @@ def run_search_resources(
         last_message_id=loading_mid or message_id,
     )
     db.commit()
-    result = bot._actions(db).search_resources(resource_keyword)
+    result = bot._actions(db).search_resources(keyword)
     save_session_data(
         db,
         chat_id=chat_id,
@@ -236,7 +220,7 @@ def run_search_resources(
         bot,
         db,
         chat_id,
-        keyword=input_keyword,
+        keyword=keyword,
         results=list(result.get("items") or []),
         page=1,
         replace_task_id=replace_task_id,
@@ -296,19 +280,22 @@ def handle_keyword(bot: TelegramBotHandler, db: Session, chat_id: int, text: str
     if shares.apply_share_text(bot, db, chat_id, text, session):
         return
     replace_task_id = int((session.context.get("replace_task_id") or 0) or 0) or None
+    if replace_task_id:
+        task = session.context if 'taskname' in session.context else bot._actions(db).get_task_detail(replace_task_id)
+        text = str(task.get('taskname') or '').strip()
+        if not text:
+            raise ValueError('请先填写任务名称')
     if int(session.context.get("tmdb_id") or 0) > 0 and str(session.context.get("tmdb_media_type") or "").strip():
         selected_tmdb = {
             "id": int(session.context.get("tmdb_id") or 0),
             "media_type": str(session.context.get("tmdb_media_type") or ""),
-            "display_title": str(session.context.get("tmdb_title") or text),
-            "standard_keyword": str(session.context.get("tmdb_title") or text),
+            "display_title": text,
         }
         run_search_resources(
             bot,
             db,
             chat_id,
-            input_keyword=text,
-            resource_keyword=str(selected_tmdb.get("standard_keyword") or text),
+            keyword=text,
             replace_task_id=replace_task_id,
             message_id=session.last_message_id,
             selected_tmdb=selected_tmdb,
@@ -337,8 +324,7 @@ def handle_keyword(bot: TelegramBotHandler, db: Session, chat_id: int, text: str
             bot,
             db,
             chat_id,
-            input_keyword=text,
-            resource_keyword=text,
+            keyword=text,
             replace_task_id=replace_task_id,
             message_id=loading_mid or session.last_message_id,
         )
@@ -478,13 +464,11 @@ def dispatch_tmdb_results(bot: TelegramBotHandler, db: Session, chat_id: int, me
         if bind_mode:
             _finish_binding(bot, db, chat_id, message_id, ctx, item)
             return
-        resource_keyword = str(item.get("standard_keyword") or item.get("display_title") or keyword).strip() or keyword
         run_search_resources(
             bot,
             db,
             chat_id,
-            input_keyword=keyword,
-            resource_keyword=resource_keyword,
+            keyword=keyword,
             replace_task_id=replace_task_id,
             message_id=message_id,
             selected_tmdb=item,
@@ -501,8 +485,7 @@ def dispatch_tmdb_results(bot: TelegramBotHandler, db: Session, chat_id: int, me
             bot,
             db,
             chat_id,
-            input_keyword=keyword,
-            resource_keyword=keyword,
+            keyword=keyword,
             replace_task_id=replace_task_id,
             message_id=message_id,
             selected_tmdb=None,

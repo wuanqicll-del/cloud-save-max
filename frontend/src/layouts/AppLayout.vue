@@ -13,7 +13,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const more = ref(false)
 const { dramaCount, primary, loadCapacity } = provideOverview()
-const version = 'v27.1.3'
+const version = 'v27.1.3.01'
 const project = 'https://github.com/wuanqicll-del/cloud-save-max'
 const navigation = [
   ['Dashboard', 'dash', '概览', '概览'], ['DramaTasks', 'show', '追剧任务', '追剧'],
