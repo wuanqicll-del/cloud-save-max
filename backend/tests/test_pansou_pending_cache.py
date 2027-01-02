@@ -37,6 +37,20 @@ class PanSouPendingCacheTest(unittest.TestCase):
         self.assertEqual(self.search(), [link["url"], late["url"]])
         self.assertEqual(self.get.call_count, 4)
 
+    def test_all_failed_recheck_is_not_cached(self):
+        pending = {'code': 0, 'data': {'total': 0, 'pending_sources': 1}}
+        failed = {'code': 0, 'data': {'total': 0, 'merged_by_type': {},
+                                      'sources': {'tg': {'state': 'failed'}, 'plugin': {'state': 'timed_out'}}}}
+        done = {'code': 0, 'data': {'total': 0, 'pending_sources': 0}}
+        self.get.return_value.json.side_effect = [pending, failed, pending, done]
+        rows, _, warning = suggestions.fetch_task_suggestions(
+            self.db, '剧名', deep=1, drive_type='baidu', filter_invalid=False, stats={})
+        self.assertEqual(rows, [])
+        self.assertIn('失败', warning)
+        self.assertEqual(self.search(), [])
+        self.assertEqual(self.search(), [])
+        self.assertEqual(self.get.call_count, 4)
+
     def test_no_recheck_uses_the_only_batch_and_accepts_legacy_responses(self):
         self.sources["pansou"].config_json = '{"server":"http://pansou","recheck_delay_seconds":0}'
         pending = {"code": 0, "data": {"pending_sources": 1, "merged_by_type": {}}}

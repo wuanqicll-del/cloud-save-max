@@ -239,6 +239,10 @@ class PanSouClient:
                 if (merged is None and isinstance(payload, dict)
                         and type(data.get("code")) is int and data["code"] == 0
                         and type(payload.get("total")) is int and payload["total"] == 0):
+                    merged = {}
+                if not isinstance(merged, dict):
+                    break
+                if not merged:
                     sources = payload.get("sources")
                     failed_states = ("failed", "timed_out", "unreachable", "overloaded")
                     if isinstance(sources, dict) and sources and all(
@@ -246,9 +250,6 @@ class PanSouClient:
                         for source in sources.values()
                     ):
                         break
-                    merged = {}
-                if not isinstance(merged, dict):
-                    break
             except (requests.RequestException, ValueError):
                 break
             items = [

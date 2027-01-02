@@ -103,7 +103,7 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                 remote_dir, fs_ids, uk, share_id_num, bdstoken, share_url
             )
 
-            # 优先保留整批错误码，并汇总各文件的失败原因。
+            # Keep the batch error first while collecting per-file failures.
             items = result.get("info")
             rows = [result, *items] if isinstance(items, list) else [result]
             errors = {}
@@ -113,7 +113,7 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
                 try:
                     errno = int(row.get("errno") or 0) or int(row.get("error_code") or 0)
                 except (TypeError, ValueError):
-                    errno = 1  # 解析异常时不回显原始字段
+                    errno = 1
                 if errno:
                     errors[errno] = self._get_error_message(errno)
             if errors:

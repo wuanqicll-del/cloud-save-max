@@ -7,6 +7,7 @@ from typing import Any, TYPE_CHECKING
 from sqlalchemy.orm import Session
 
 from app.services.drives.items import item_fid as _pick_fid, item_name as _pick_name
+from app.services.drives.listing import directory_items
 from app.services.telegram_bot import editor, shares
 from app.services.telegram_bot.formatters import button, file_size_text, keyboard, nested_value as _get_nested
 from app.services.telegram_bot.session_store import load_session_data, save_session_data
@@ -52,8 +53,7 @@ def _pick_size(payload: dict[str, Any]) -> int | None:
 
 
 def drive_items(adapter: Any, pdir_fid: str, max_items: int) -> list[dict[str, Any]]:
-    listing = adapter.ls_dir(str(pdir_fid), max_items=int(max_items))
-    raw_items = (((listing or {}).get("data") or {}).get("list")) or []
+    raw_items = directory_items(adapter, str(pdir_fid), int(max_items))
     items: list[dict[str, Any]] = []
     for raw in raw_items[: int(max_items)]:
         fid = _pick_fid(raw)

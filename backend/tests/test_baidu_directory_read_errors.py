@@ -9,6 +9,8 @@ from app.extensions.adapters.baidu_adapter import BaiduAdapter
 from app.extensions.runtime.drama_executor.transfer import DriveTransfer
 from app.schemas.task_browse import DriveBrowseIn
 from app.services.drives import browse
+from app.services.drama import snapshots
+from app.services.telegram_bot import browsers
 
 
 def response(status=200, **body):
@@ -55,6 +57,22 @@ class DirectoryReadErrorsTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, "DRIVE_LIST_FAILED")
                     self.assertIn(reason, error.exception.message)
                     self.assertNotIn("example.invalid", error.exception.message)
+
+    def test_bot_and_snapshot_distinguish_errors_from_empty_directories(self):
+        for read in (lambda: browsers.drive_items(self.drive, '0', 20),
+                     lambda: snapshots.fetch_savepath_files(self.drive, '/')):
+            self.drive._request.side_effect = [response(429), response(list=[], total=1), response(list=[])]
+            with self.assertRaisesRegex(RuntimeError, '限流'):
+                read()
+            with self.assertRaisesRegex(RuntimeError, '分页'):
+                read()
+            self.assertEqual(read(), [])
+
+    def test_directory_lookup_does_not_expose_the_request_url(self):
+        self.drive._request.side_effect = ConnectionError('https://example.invalid/private')
+        with self.assertRaisesRegex(RuntimeError, '读取失败') as error:
+            browse.resolve_drive_directory(self.drive, '/dest')
+        self.assertNotIn('example.invalid', str(error.exception))
 
     def test_missing_directory_is_created_and_verified(self):
         for path, lookup in (("/dest", response(list=[])), ("/new/dest", response(errno=-9)),

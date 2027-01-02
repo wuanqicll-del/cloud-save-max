@@ -23,6 +23,7 @@ from app.services.drives.items import (
     match_dir_fid,
 )
 from app.services.drives.accounts import get_enabled_account, pick_default_account, pick_default_account_name
+from app.services.drives.listing import DirectoryReadError, directory_fids, directory_items
 
 
 def resolve_account(db: Session, account_name: str | None, shareurl: str | None) -> tuple[str, str | None]:
@@ -64,26 +65,17 @@ def resolve_drive_directory(adapter, path: str, *, empty_path: str = "") -> tupl
     if not normalized.startswith("/"):
         normalized = "/" + normalized
     normalized = normalized.rstrip("/") or empty_path
-    fid = match_dir_fid(adapter.get_fids([normalized]), normalized)
+    fid = match_dir_fid(directory_fids(adapter, [normalized]), normalized)
     segments = [part for part in normalized.split("/") if part]
     if not segments:
         return fid, []
     parents = ["/" + "/".join(segments[:i + 1]) for i in range(len(segments))]
     by_path = {}
-    for item in adapter.get_fids(parents) or []:
+    for item in directory_fids(adapter, parents):
         parent = item.get("file_path") or item.get("path") or item.get("filePath")
         if parent and item.get("fid"):
             by_path[str(parent)] = str(item["fid"])
     return fid, [{"fid": by_path[parent], "name": name} for parent, name in zip(parents, segments) if parent in by_path]
-
-
-def _baidu_list_error(reason):
-    # Both exceptions and ls_dir messages can contain the full request URL.
-    if "限流" in str(reason):
-        return bad_request("DRIVE_LIST_FAILED", "百度请求被限流，请稍后重试")
-    if "分页" in str(reason):
-        return bad_request("DRIVE_LIST_FAILED", "百度目录分页不完整，请稍后重试")
-    return bad_request("DRIVE_LIST_FAILED", "百度目录读取失败，请稍后重试")
 
 
 def browse_drive(payload: DriveBrowseIn, db: Session):
@@ -92,11 +84,9 @@ def browse_drive(payload: DriveBrowseIn, db: Session):
     dir_path = str(payload.dir_path or "").strip() or "/"
     try:
         pdir_fid, parents = resolve_drive_directory(adapter, dir_path)
-        listing = adapter.ls_dir(str(pdir_fid), max_items=payload.max_items) if pdir_fid else None
-    except Exception as exc:
-        if drive_type != "baidu":
-            raise
-        raise _baidu_list_error(exc) from exc
+        raw_items = directory_items(adapter, str(pdir_fid), payload.max_items) if pdir_fid else []
+    except DirectoryReadError as exc:
+        raise bad_request('DRIVE_LIST_FAILED', str(exc)) from exc
     paths = [DriveBrowsePathOut(**parent) for parent in parents]
     if not pdir_fid:
         return DriveBrowseOut(
@@ -109,13 +99,6 @@ def browse_drive(payload: DriveBrowseIn, db: Session):
             paths=paths,
         )
 
-    if drive_type == "baidu":
-        data = listing.get("data") if isinstance(listing, dict) else None
-        if (not isinstance(data, dict) or not isinstance(data.get("list"), list)
-                or listing.get("code") not in (0, "0")):
-            message = listing.get("message") if isinstance(listing, dict) else None
-            raise _baidu_list_error(message)
-    raw_items = (((listing or {}).get("data") or {}).get("list")) or []
     items: list[DriveBrowseItemOut] = []
     for raw in raw_items[: payload.max_items]:
         fid = _pick_fid(raw)

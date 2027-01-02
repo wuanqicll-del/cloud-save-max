@@ -34,6 +34,8 @@ class PanSouEmptyResultsTest(unittest.TestCase):
         sources = {"plugin": {"state": "failed"}, "tg": {"state": "unreachable"}}
         for response in (
             {"code": 0, "data": {"total": 0, "sources": sources}},
+            {"code": 0, "data": {"total": 0, "sources": sources, "merged_by_type": {}}},
+            {"code": 0, "data": {"total": 0, "sources": sources, "merged_by_type": None}},
             {"code": 1, "data": {"total": 0}}, {"data": {"total": 0}},
             {"code": False, "data": {"total": 0}}, {"code": 0, "data": {}},
             {"code": 0, "data": {"total": 1}}, {"code": 0, "data": {"total": False}},

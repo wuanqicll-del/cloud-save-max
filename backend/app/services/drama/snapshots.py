@@ -16,6 +16,7 @@ from app.services.drives.items import (
     item_size as _pick_size,
     updated_at as _pick_updated_at,
 )
+from app.services.drives.listing import directory_fids, directory_items
 from app.services.drives.video import is_snapshot_video
 
 
@@ -48,7 +49,7 @@ def resolve_dir_fid(adapter: Any, savepath: str) -> str | None:
     if savepath == "/":
         return "0"
     options = {'strict': True} if getattr(adapter, 'DRIVE_TYPE', None) == '115' else {}
-    fid_list = adapter.get_fids([savepath], **options) or []
+    fid_list = directory_fids(adapter, [savepath], **options)
     match = None
     for item in fid_list:
         item_path = item.get("file_path") or item.get("path") or item.get("filePath")
@@ -66,10 +67,7 @@ def fetch_savepath_files(adapter: Any, savepath: str) -> list[dict[str, Any]]:
     if not fid:
         return []
     options = {'strict': True} if getattr(adapter, 'DRIVE_TYPE', None) == '115' else {}
-    listing = adapter.ls_dir(str(fid), max_items=0, **options) or {}
-    if options and (listing.get('code') != 0 or not isinstance((listing.get('data') or {}).get('list'), list)):
-        raise RuntimeError('115 保存目录读取失败，保留上次进度')
-    raw_items = (((listing or {}).get("data") or {}).get("list")) or []
+    raw_items = directory_items(adapter, str(fid), 0, **options)
     result: list[dict[str, Any]] = []
     for raw in raw_items:
         if _bool_is_dir(raw):
