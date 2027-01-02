@@ -25,6 +25,16 @@ class DoubanClient:
 
     def get_categories(self) -> dict[str, Any]:
         return {
+            "tv_drama": {
+                "label": "最近热门剧集",
+                "media_type": "tv",
+                "subs": ["综合", "国产剧", "欧美剧", "日剧", "韩剧", "动画", "纪录片"],
+            },
+            "tv_variety": {
+                "label": "最近热门综艺",
+                "media_type": "tv",
+                "subs": ["综合", "国内", "国外"],
+            },
             "movie_hot": {
                 "label": "热门电影",
                 "media_type": "movie",
@@ -44,16 +54,6 @@ class DoubanClient:
                 "label": "冷门佳片",
                 "media_type": "movie",
                 "subs": ["全部", "华语", "欧美", "韩国", "日本"],
-            },
-            "tv_drama": {
-                "label": "最近热门剧集",
-                "media_type": "tv",
-                "subs": ["综合", "国产剧", "欧美剧", "日剧", "韩剧", "动画", "纪录片"],
-            },
-            "tv_variety": {
-                "label": "最近热门综艺",
-                "media_type": "tv",
-                "subs": ["综合", "国内", "国外"],
             },
         }
 

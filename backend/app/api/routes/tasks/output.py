@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
 from app.schemas.task import TaskExecutionOut, TaskOut
+from app.services.drama.activity import drama_stage
 from app.services.drama.progress import build_drama_update_progress
 from app.services.drama.tmdb_status import load_tmdb_maps, tmdb_cache_key, tmdb_ended
 
@@ -94,6 +95,7 @@ def task_out(
         poster_path=poster_path,
         backdrop_path=backdrop_path,
         drama_update_progress=drama_update_progress,
+        drama_stage=drama_stage(item.task_uid, pending) if item.task_type == 'drama' else None,
         aggregate_progress=public_progress(db, pending),
         enabled=item.enabled,
         addition=json.loads(item.addition_json) if item.addition_json else {},

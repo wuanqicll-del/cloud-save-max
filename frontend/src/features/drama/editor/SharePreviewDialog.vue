@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import CloudIcon from '@/components/CloudIcon.vue'
 import PreviewOutcome from './PreviewOutcome.vue'
-import { previewShare, type SharePreviewItem } from '@/features/search/shares'
+import type { SharePreviewItem } from '@/features/search/shares'
 import type { TaskSuggestionItem } from '@/features/search/resources'
 import { detectDriveTypeByUrl } from '@/features/drives/driveType'
 import type { DramaForm } from './dramaForm'
 import { saveAccount } from './dramaForm'
 import { formatSize, formatTs } from '@/utils/fileDisplay'
 import type { SharerCommand, useSharers } from './useSharers'
-import { useDirectoryBack } from '@/plugins/mobileLayers'
+import { useSharePreviewCache } from './sharePreviewCache'
+import { usePickerBack } from '@/plugins/mobileLayers'
 
 const props = defineProps<{
   state: Pick<DramaForm,
@@ -26,6 +27,8 @@ const emit = defineEmits<{
 }>()
 const { state, sharers } = props
 const { isSharerPreferred, isSharerBlocked } = sharers
+const loadPreview = useSharePreviewCache(sharers.previewCacheMinutes)
+usePickerBack()
 
 const sharePicker = reactive({
   visible: false,
@@ -33,7 +36,7 @@ const sharePicker = reactive({
   shareurl: '' as string,
   root_shareurl: '' as string,
   pdir_fid: null as string | null,
-  stack: [] as Array<{ name: string; pdir_fid: string }>,
+  stack: [] as Array<{ name: string; pdir_fid: string; parent?: { url: string; fid: string | null } }>,
   items: [] as SharePreviewItem[],
   sharerName: '' as string,
   isPreferredSharer: false,
@@ -147,16 +150,15 @@ async function openSharePicker(overrideUrl?: string) {
 }
 
 let requestVersion = 0
-useDirectoryBack(() => sharePicker.stack.length, goShareBack)
 
 async function refreshSharePicker(pdir_fid: string | null) {
   const version = ++requestVersion
-  sharePicker.loading = true
+  sharePicker.pdir_fid = pdir_fid
   sharePicker.folderBlockReason = ''
   try {
     const isQuark = detectDriveTypeByUrl(sharePicker.shareurl) === 'quark'
     const target = state.aggregate ? 'quark' : 'main'
-    const data = await previewShare({
+    const result = loadPreview({
       shareurl: sharePicker.shareurl,
       account_name: saveAccount(state, target),
       primary_account_name: target === 'quark' ? saveAccount(state, 'main') : undefined,
@@ -186,8 +188,9 @@ async function refreshSharePicker(pdir_fid: string | null) {
       rename_mode: (state.addition as any)?.rename_mode || undefined,
       task_uid: props.taskUid || undefined,
     })
+    sharePicker.loading = result instanceof Promise
+    const data = result instanceof Promise ? await result : result
     if (version !== requestVersion || !sharePicker.visible) return
-    sharePicker.pdir_fid = data.pdir_fid || null
     sharePicker.folderBlockReason = String(data.folder_filter_reason || '').trim()
     sharePicker.items = data.items || []
     if (data.share_author_name && (!state.aggregate || isQuark)) {
@@ -205,17 +208,16 @@ function enterShareDir(item: SharePreviewItem) {
     ElMessage.warning(item.filtered_by_folder)
     return
   }
-  sharePicker.stack.push({ name: item.name, pdir_fid: item.fid })
+  const parent = { url: sharePicker.shareurl, fid: sharePicker.pdir_fid }
+  sharePicker.stack.push({ name: item.name, pdir_fid: item.fid, parent })
   sharePicker.shareurl = getShareurl(sharePicker.root_shareurl, { fid: item.fid, name: item.name })
   refreshSharePicker(item.fid)
 }
 
 function goShareBack() {
-  sharePicker.stack.pop()
-  const target = sharePicker.stack.at(-1)
-  const fid = target?.pdir_fid || '0'
-  sharePicker.shareurl = getShareurl(sharePicker.root_shareurl, { fid, name: target?.name || '/' })
-  refreshSharePicker(fid === '0' ? null : fid)
+  const parent = sharePicker.stack.pop()?.parent
+  sharePicker.shareurl = parent?.url ?? sharePicker.root_shareurl
+  refreshSharePicker(parent?.fid ?? null)
 }
 
 function onShareRowClick(row: SharePreviewItem) {
@@ -263,27 +265,29 @@ defineExpose({ open: openSharePicker, previewSuggestion })
 </script>
 
 <template>
-  <el-dialog v-model="sharePicker.visible" title="选择需转存的文件夹" width="min(1050px, 94vw)" :fullscreen="isMobile" append-to-body>
-    <div v-if="sharePicker.sharerName" class="sharer-tools">
-      <span>分享者</span>
-      <el-tag :type="sharePicker.isPreferredSharer ? 'success' : 'info'">{{ sharePicker.sharerName }}</el-tag>
-      <el-button v-if="isSharerPreferred(sharePicker.sharerName)" size="small" type="info" plain @click="updateSharer('unprefer')">移除优选</el-button>
-      <el-button v-else size="small" type="success" plain @click="updateSharer('prefer')">加入优选</el-button>
-      <el-button v-if="isSharerBlocked(sharePicker.sharerName)" size="small" type="info" plain @click="updateSharer('unblock')">取消屏蔽</el-button>
-      <el-button v-else size="small" type="danger" plain @click="updateSharer('block')">屏蔽</el-button>
+  <el-dialog v-model="sharePicker.visible" title="选择需转存的文件夹" class="share-preview-dialog" width="min(1050px, 94vw)" :fullscreen="isMobile" append-to-body>
+    <div class="preview-info">
+      <div v-if="sharePicker.sharerName" class="sharer-tools">
+        <span>分享者</span>
+        <el-tag :type="sharePicker.isPreferredSharer ? 'success' : 'info'">{{ sharePicker.sharerName }}</el-tag>
+        <el-button v-if="isSharerPreferred(sharePicker.sharerName)" size="small" type="info" plain @click="updateSharer('unprefer')">移除优选</el-button>
+        <el-button v-else size="small" type="success" plain @click="updateSharer('prefer')">加入优选</el-button>
+        <el-button v-if="isSharerBlocked(sharePicker.sharerName)" size="small" type="info" plain @click="updateSharer('unblock')">取消屏蔽</el-button>
+        <el-button v-else size="small" type="danger" plain @click="updateSharer('block')">屏蔽</el-button>
+      </div>
+      <div class="preview-path">
+        <CloudIcon name="folder" :size="16" />
+        <span>/{{ sharePicker.stack.filter((x) => x.name !== '当前目录').map((x) => x.name).join('/') }}</span>
+      </div>
+      <el-alert
+        v-if="sharePicker.folderBlockReason"
+        :title="sharePicker.folderBlockReason"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 6px"
+      />
     </div>
-    <div class="preview-path">
-      <CloudIcon name="folder" :size="16" />
-      <span>/{{ sharePicker.stack.filter((x) => x.name !== '当前目录').map((x) => x.name).join('/') }}</span>
-    </div>
-    <el-alert
-      v-if="sharePicker.folderBlockReason"
-      :title="sharePicker.folderBlockReason"
-      type="warning"
-      :closable="false"
-      show-icon
-      style="margin-bottom: 6px"
-    />
     <template v-if="isMobile">
       <div class="sort-line">
         <span>转存预览</span>
@@ -343,7 +347,24 @@ defineExpose({ open: openSharePicker, previewSuggestion })
 
 <style scoped src="./folderEntries.css"></style>
 
+<style>
+.el-dialog.share-preview-dialog.is-fullscreen {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  padding-bottom: calc(14px + env(safe-area-inset-bottom));
+}
+.share-preview-dialog.is-fullscreen > .el-dialog__body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, max-content) auto minmax(min(90px, 24dvh), 1fr);
+}
+</style>
+
 <style scoped>
+.preview-info, .folder-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .sharer-tools, .preview-path { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px; margin-bottom: 10px; }
 .sharer-tools { flex-wrap: wrap; }
 .sharer-tools :deep(.el-button) { margin: 0; }

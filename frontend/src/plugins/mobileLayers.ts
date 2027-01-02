@@ -2,14 +2,13 @@ import { getCurrentInstance, inject, provide, ref, toValue, watch, type App, typ
 import { ElMessageBox } from 'element-plus'
 import { useBackStep } from '@/router/mobileBack'
 
-type Folder = { depth: () => number; up: () => void }
-const directory: InjectionKey<Folder> = Symbol('directory')
 type Leave = (close: () => void) => void
 const drawerEditor: InjectionKey<Leave> = Symbol('drawerEditor')
 const dialogEditor: InjectionKey<Leave> = Symbol('dialogEditor')
 
-export function useDirectoryBack(depth: Folder['depth'], up: Folder['up']) {
-  provide(directory, { depth, up })
+// A picker nested inside an editor dialog must not inherit its discard prompt.
+export function usePickerBack() {
+  provide(dialogEditor, close => close())
 }
 
 export function useEditorBack(open: () => boolean, state: MaybeRefOrGetter<object | string>, busy: () => boolean, kind: 'drawer' | 'dialog' = 'drawer') {
@@ -36,7 +35,6 @@ export function useEditorBack(open: () => boolean, state: MaybeRefOrGetter<objec
 function registerPanel(drawer: boolean) {
   const instance = getCurrentInstance()!
   const panel = instance.exposed as { handleClose?: () => void } | null
-  const folder = drawer ? undefined : inject(directory, undefined)
   const leave = inject(drawer ? drawerEditor : dialogEditor, undefined)
   const closing = ref(false)
   watch(() => instance.props.modelValue, () => { closing.value = false })
@@ -45,9 +43,8 @@ function registerPanel(drawer: boolean) {
     closing.value = true
     panel.handleClose()
   }
-  useBackStep(() => instance.props.modelValue && !closing.value ? 1 + (folder?.depth() || 0) : 0, () => {
+  useBackStep(() => Boolean(instance.props.modelValue) && !closing.value, () => {
     if (instance.props.closeOnPressEscape === false) return
-    if (folder) return folder.depth() ? folder.up() : close()
     if (leave) leave(close)
     else close()
   })

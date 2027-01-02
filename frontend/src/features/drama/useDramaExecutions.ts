@@ -23,12 +23,15 @@ function receiveResult(item: RunResult, execution: { id: number; status: string;
   if (!item.stage || execution.stage === 'aggregate') item.stage = execution.stage || ''
 }
 
-async function streamExecution(item: RunResult, signal: AbortSignal) {
+async function streamExecution(item: RunResult, signal: AbortSignal, onTransfer: (id: number) => void) {
   const response = await postTaskStream(`/api/tasks/${item.taskId}/run/stream`, signal)
   for await (const { eventType, data } of readTaskEvents(response)) {
     signal.throwIfAborted()
     if (eventType === 'init') item.status = 'running'
-    if (eventType === 'stage') item.stage = String(data?.stage || '')
+    if (eventType === 'stage') {
+      item.stage = String(data?.stage || '')
+      if (item.stage === 'save_file') onTransfer(item.taskId)
+    }
     if (eventType === 'log') item.content += `${String(data?.line ?? '')}\n`
     if (eventType === 'done') {
       const exe = data?.execution
@@ -61,6 +64,8 @@ export function useDramaExecutions(
   loadData: () => Promise<void>,
 ) {
   const manualRuns = reactive(new Set<number>())
+  const transferring = reactive(new Set<number>())
+  const markTransfer = (id: number) => transferring.add(id)
   const batchRunningId = ref<number | null>(null)
   let disposed = false
   let runLogController: AbortController | null = null
@@ -112,8 +117,16 @@ export function useDramaExecutions(
   }
 
   function isRunning(task: TaskItem) {
-    return manualRuns.has(task.id) || batchRunningId.value === task.id || task.aggregate_progress?.status === 'running' ||
+    return !!task.drama_stage || manualRuns.has(task.id) || batchRunningId.value === task.id || task.aggregate_progress?.status === 'running' ||
       (!task.aggregate_progress && task.executions?.[0]?.status === 'running')
+  }
+
+  function runningStage(task: TaskItem) {
+    if (!isRunning(task)) return null
+    const stage = task.aggregate_progress?.stage
+    if (stage && stage !== 'transfer') return stage
+    if (transferring.has(task.id)) return 'transfer'
+    return task.drama_stage || stage || 'search'
   }
 
   async function restoreLatestExecution(controller: AbortController) {
@@ -136,7 +149,7 @@ export function useDramaExecutions(
       title: `执行日志：${row.taskname}`, visible: true, taskId: Number(row.id) || 0,
     })
     try {
-      const done = await streamExecution(runLogDialog, controller.signal)
+      const done = await streamExecution(runLogDialog, controller.signal, markTransfer)
       if (runLogController !== controller) return
       if (done) notifyResult(runLogDialog)
       await loadData()
@@ -153,6 +166,7 @@ export function useDramaExecutions(
       ElMessage.error(runLogDialog.message || '任务执行失败')
     } finally {
       manualRuns.delete(row.id)
+      transferring.delete(row.id)
       if (runLogController === controller) runLogController = null
     }
   }
@@ -215,7 +229,7 @@ export function useDramaExecutions(
         batchRunningId.value = item.taskId
         runAllController = new AbortController()
         try {
-          await streamExecution(item, runAllController.signal)
+          await streamExecution(item, runAllController.signal, markTransfer)
           if (item.status === 'running') {
             item.status = 'unknown'
             item.message = '执行结束但未收到 done 事件'
@@ -229,6 +243,7 @@ export function useDramaExecutions(
           item.status = 'failed'
           item.message = e?.message || String(e || '')
         } finally {
+          transferring.delete(item.taskId)
           batchRunningId.value = null
           runAllController = null
         }
@@ -248,7 +263,7 @@ export function useDramaExecutions(
   })
 
   return {
-    runLogDialog, runAllDialog, isAggregateRunning, isRunning,
+    runLogDialog, runAllDialog, isAggregateRunning, isRunning, runningStage,
     handleRun, confirmRunAll, stopRunLogStream, stopRunAllStream,
   }
 }

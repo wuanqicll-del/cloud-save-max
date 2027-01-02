@@ -112,7 +112,10 @@ watch(
       return
     }
     if ((state.aggregate || task?.extra?.aggregate) && previous?.[0] && previous[1] === task) return
-    if (!previous?.[0]) loadTemplates()
+    if (!previous?.[0]) {
+      loadTemplates()
+      void sharers.loadSharerFilterConfig()
+    }
     syncState()
     await refreshSchedule()
   },

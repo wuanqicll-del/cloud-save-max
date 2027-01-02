@@ -7,7 +7,7 @@ import { browseLocalSync } from '@/features/sync/api'
 import type { SyncEndpoint } from './types'
 import type { PathBrowseItem, PathBrowsePath } from '@/types/pathBrowse'
 import { formatSize, formatTs } from '@/utils/fileDisplay'
-import { useDirectoryBack } from '@/plugins/mobileLayers'
+import { usePickerBack } from '@/plugins/mobileLayers'
 
 type Endpoint = 'source' | 'target'
 const props = defineProps<{ taskName: string; isMobile?: boolean; compact?: boolean }>()
@@ -159,7 +159,7 @@ async function pickerGoRoot() {
   await refreshPathPicker()
 }
 
-useDirectoryBack(() => browsePath(pathPicker.dirPath).split('/').filter(Boolean).length, pickerGoBack)
+usePickerBack()
 
 async function pickerGoBack() {
   if (pathPicker.endpointType === 'openlist') {

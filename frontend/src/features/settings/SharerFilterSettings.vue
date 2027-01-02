@@ -12,6 +12,7 @@ const sharerFilter = reactive({
   blocked: [] as string[],
   validate_batch_size: 5,
   preview_cache_ttl_seconds: 300,
+  transfer_preview_cache_minutes: 10,
 })
 
 const sharerDialog = reactive({
@@ -40,6 +41,7 @@ function applySharerFilter(data: SharerFilterConfig) {
   sharerFilter.blocked = (data.blocked_sharers || '').split('|').map((s: string) => s.trim()).filter(Boolean)
   sharerFilter.validate_batch_size = data.validate_batch_size || 5
   sharerFilter.preview_cache_ttl_seconds = data.preview_cache_ttl_seconds || 300
+  sharerFilter.transfer_preview_cache_minutes = data.transfer_preview_cache_minutes ?? 10
 }
 
 async function loadSharerFilter() {
@@ -63,6 +65,7 @@ async function saveSharerFilter() {
       blocked_sharers: sharerFilter.blocked.join('|'),
       validate_batch_size: Number(sharerFilter.validate_batch_size) || 5,
       preview_cache_ttl_seconds: Number(sharerFilter.preview_cache_ttl_seconds) || 300,
+      transfer_preview_cache_minutes: sharerFilter.transfer_preview_cache_minutes ?? 10,
     }
     const data = await updateSharerFilterSettings(payload)
     applySharerFilter(data)
@@ -132,9 +135,13 @@ defineExpose({ load: loadSharerFilter })
         <el-input-number v-model="sharerFilter.validate_batch_size" :min="1" :max="20" :disabled="!canWrite" />
         <div class="form-item-hint">默认 5 条。并行数越大，网盘账号负担越重。</div>
       </el-form-item>
-      <el-form-item label="缓存时长（秒）">
+      <el-form-item label="搜索验证缓存时长（秒）">
         <el-input-number v-model="sharerFilter.preview_cache_ttl_seconds" :min="30" :max="3600" :disabled="!canWrite" />
         <div class="form-item-hint">文件列表默认缓存 300 秒。时间越短，请求越多。</div>
+      </el-form-item>
+      <el-form-item label="转存预览缓存时长（分钟）">
+        <el-input-number v-model="sharerFilter.transfer_preview_cache_minutes" :min="0" :precision="0" :disabled="!canWrite" />
+        <div class="form-item-hint">默认 10 分钟，设为 0 关闭。缓存期间再次打开同一目录会显示上次的预览。</div>
       </el-form-item>
     </el-form>
   </section>

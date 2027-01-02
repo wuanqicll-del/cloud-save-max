@@ -13,6 +13,7 @@ DEFAULTS = {
     "blocked_sharers": "",
     "validate_batch_size": "5",
     "preview_cache_ttl_seconds": "300",
+    "transfer_preview_cache_minutes": "10",
 }
 
 
@@ -41,6 +42,7 @@ def load_sharer_settings(db: Session) -> dict:
         **values,
         "validate_batch_size": int(values["validate_batch_size"] or DEFAULTS["validate_batch_size"]),
         "preview_cache_ttl_seconds": int(values["preview_cache_ttl_seconds"] or DEFAULTS["preview_cache_ttl_seconds"]),
+        "transfer_preview_cache_minutes": int(values["transfer_preview_cache_minutes"] or DEFAULTS["transfer_preview_cache_minutes"]),
     }
 
 
@@ -53,7 +55,8 @@ def _limit_cache_ttl(value: int) -> int:
 
 
 def update_sharer_settings(db: Session, *, preferred_sharers: str | None = None, blocked_sharers: str | None = None,
-                           validate_batch_size: int | None = None, preview_cache_ttl_seconds: int | None = None) -> None:
+                           validate_batch_size: int | None = None, preview_cache_ttl_seconds: int | None = None,
+                           transfer_preview_cache_minutes: int | None = None) -> None:
     if preferred_sharers is not None:
         set_setting(db, "preferred_sharers", preferred_sharers, "优选分享者列表，多个昵称用竖线分隔")
     if blocked_sharers is not None:
@@ -64,6 +67,8 @@ def update_sharer_settings(db: Session, *, preferred_sharers: str | None = None,
     if preview_cache_ttl_seconds is not None:
         v = _limit_cache_ttl(preview_cache_ttl_seconds)
         set_setting(db, "preview_cache_ttl_seconds", str(v), "文件列表缓存时长（秒）")
+    if transfer_preview_cache_minutes is not None:
+        set_setting(db, "transfer_preview_cache_minutes", str(transfer_preview_cache_minutes), "转存预览缓存时长（分钟）")
 
 
 def validation_batch_size(db: Session) -> int:

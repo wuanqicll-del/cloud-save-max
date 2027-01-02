@@ -5,7 +5,7 @@ import DriveMark from '@/components/DriveMark.vue'
 import TaskCover from '@/components/TaskCover.vue'
 import { formatTs } from '@/utils/fileDisplay'
 import DramaTaskDetails from './DramaTaskDetails.vue'
-import { aggregateProgressText, progressTooltip } from './progress'
+import { progressTooltip } from './progress'
 import type { DramaEntry } from './useDramaCollection'
 
 const props = defineProps<{
@@ -39,7 +39,7 @@ const progressHint = computed(() => {
     <button type="button" class="drama-info" aria-haspopup="dialog" :aria-expanded="expanded"
       :aria-label="`${task.taskname}，${entry.subtitle}，${entry.state.label}，${progressHint}，查看详情`" @click="expanded = true">
       <TaskCover :task="task" class="scene" />
-      <span class="task-state" :title="aggregate ? aggregateProgressText(aggregate) : lastRun?.message || ''">
+      <span class="task-state" :title="entry.aggregateText || (entry.running ? entry.state.label : lastRun?.message || '')">
         <i />{{ entry.state.label }}
       </span>
       <span class="card-bottom">

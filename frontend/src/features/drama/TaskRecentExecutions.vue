@@ -42,8 +42,9 @@ watch(() => [props.taskId, props.revision, props.status, retry.value], async (_,
 </template>
 
 <style scoped>
-.task-history { margin-top: 16px; min-width: 0; }
+.task-history { display: flex; flex-direction: column; margin-top: 16px; min-width: 0; min-height: 0; }
 .task-history > strong { display: block; margin-bottom: 8px; color: var(--ink); }
+.task-exec, .empty-copy { height: 210px; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .task-exec__msg { min-width: 0; overflow-wrap: anywhere; }
 .task-exec {
   display: flex;
@@ -52,6 +53,7 @@ watch(() => [props.taskId, props.revision, props.status, retry.value], async (_,
 }
 
 .task-exec__item {
+  flex: none;
   padding: 12px;
   border-radius: 10px;
   background: var(--panel-bg);
@@ -74,8 +76,6 @@ watch(() => [props.taskId, props.revision, props.status, retry.value], async (_,
 
 .task-exec__tree {
   margin: 10px 0 0;
-  max-height: 40vh;
-  overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 12px;

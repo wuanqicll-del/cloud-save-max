@@ -18,7 +18,6 @@ export function useDramaList() {
   const loading = ref(false)
   const tasks = ref<TaskItem[]>([])
   const historyRevision = ref(0)
-  const needsRefresh = computed(() => tasks.value.some((task) => task.extra?.aggregate || task.executions?.[0]?.status === 'running'))
   const accounts = ref<DriveAccountItem[]>([])
   const plugins = ref<PluginItem[]>([])
   const syncTasks = ref<SyncTaskItem[]>([])
@@ -91,9 +90,9 @@ export function useDramaList() {
   }
 
   function refreshAggregateProgress(isRunning: (task: TaskItem) => boolean) {
-    if (!needsRefresh.value || loading.value || aggregateRefreshController || document.hidden) return
+    if (loading.value || aggregateRefreshController || document.hidden) return
     const now = Date.now()
-    if (!tasks.value.some(isRunning) && now - lastAggregateRefresh < 15000) return
+    if (!tasks.value.some(isRunning) && (now - lastAggregateRefresh < 15000 || !tasks.value.some(task => task.enabled))) return
     lastAggregateRefresh = now
     void refreshTaskRows()
   }

@@ -5,6 +5,7 @@ export type SharerFilterConfig = {
   blocked_sharers: string
   validate_batch_size: number
   preview_cache_ttl_seconds: number
+  transfer_preview_cache_minutes: number
 }
 
 export type SharerFilterUpdate = {
@@ -12,6 +13,7 @@ export type SharerFilterUpdate = {
   blocked_sharers?: string | null
   validate_batch_size?: number | null
   preview_cache_ttl_seconds?: number | null
+  transfer_preview_cache_minutes?: number | null
 }
 
 export async function fetchSharerFilterSettings() {

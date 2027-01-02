@@ -8,12 +8,13 @@ import { useIsMobile } from '@/composables/useIsMobile'
 import { SYNC_READ } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import type { PathBrowseResponse } from '@/types/pathBrowse'
-import { useDirectoryBack } from '@/plugins/mobileLayers'
+import { usePickerBack } from '@/plugins/mobileLayers'
 
 const model = defineModel<string>({ required: true })
 const props = defineProps<{ disabled?: boolean; placeholder?: string }>()
 
 const auth = useAuthStore()
+usePickerBack()
 const canBrowse = computed(() => auth.permissions.includes(SYNC_READ))
 const isMobile = useIsMobile()
 const visible = ref(false)
@@ -54,8 +55,6 @@ function openPicker() {
 function parentDirectory() {
   return path.value.slice(0, path.value.lastIndexOf('/')) || '/'
 }
-
-useDirectoryBack(() => path.value.split('/').filter(Boolean).length, () => { void loadDirectory(parentDirectory()) })
 
 function selectDirectory() {
   if (props.disabled || loading.value || !result.value?.exists) return

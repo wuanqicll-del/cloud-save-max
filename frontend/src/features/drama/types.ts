@@ -49,6 +49,7 @@ export type TaskItem = {
     snapshot_captured_at?: string | null
     reason?: string | null
   } | null
+  drama_stage?: 'search' | 'transfer' | null
   aggregate_progress?: {
     stage: 'transfer' | 'download' | 'upload' | 'library'
     status: 'running' | 'failed' | 'waiting'

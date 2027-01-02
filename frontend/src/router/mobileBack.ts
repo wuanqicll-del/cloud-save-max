@@ -26,7 +26,7 @@ function rewind(count: number) {
 function reconcile() {
   queued = false
   if (navigating || moving) return
-  // A deep initial folder must not exhaust mobile browsers' history write limit.
+  // Limit consecutive history writes on mobile browsers.
   const target = mobile.matches ? Math.min(24, layers.reduce((n, layer) => n + layer.depth, 0)) : 0
   const current = depth()
   if (current > target) return void rewind(current - target)

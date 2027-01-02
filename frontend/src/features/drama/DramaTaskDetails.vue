@@ -4,7 +4,7 @@ import TaskCover from '@/components/TaskCover.vue'
 import AggregateResetButton from '@/features/aggregate/AggregateResetButton.vue'
 import { formatTs } from '@/utils/fileDisplay'
 import TaskRecentExecutions from './TaskRecentExecutions.vue'
-import { aggregateProgressText, progressTagText, progressTooltip } from './progress'
+import { progressTagText, progressTooltip } from './progress'
 import type { DramaEntry } from './useDramaCollection'
 
 const props = defineProps<{
@@ -27,8 +27,9 @@ const lastRun = computed(() => task.value.executions?.[0])
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="任务详情" width="min(92vw, 560px)" append-to-body @closed="emit('close')">
-    <div class="drama-details">
+  <el-dialog v-model="visible" title="任务详情" width="min(92vw, 560px)" class="drama-detail-dialog"
+    align-center append-to-body @closed="emit('close')">
+    <div class="detail-summary">
       <div class="details-title">
         <TaskCover :task="task" class="detail-image" />
         <div>
@@ -45,15 +46,15 @@ const lastRun = computed(() => task.value.executions?.[0])
         <template v-if="aggregate">
           <dt>聚合阶段</dt>
           <dd>
-            <strong>{{ aggregateProgressText(aggregate) }}</strong>
+            <strong>{{ entry.aggregateText }}</strong>
             <AggregateResetButton v-if="!entry.running" :task-id="task.id" :name="task.taskname" :version="aggregate.reset_version" @refresh="emit('refresh')" />
             <div v-if="aggregate.message">{{ aggregate.message }}</div>
             <div v-if="aggregate.status !== 'running'">重试会继续当前批次；重置后下次追剧将重新核对进度。</div>
           </dd>
         </template>
       </dl>
-      <TaskRecentExecutions :task-id="task.id" :revision="revision" :status="aggregate?.status || lastRun?.status" />
     </div>
+    <TaskRecentExecutions :task-id="task.id" :revision="revision" :status="aggregate?.status || lastRun?.status" />
     <template v-if="canRun || canWrite" #footer>
       <div class="detail-actions">
         <el-button v-if="canWrite" @click="emit('toggle')">{{ task.enabled ? '暂停追剧' : '启用追剧' }}</el-button>
@@ -65,14 +66,31 @@ const lastRun = computed(() => task.value.executions?.[0])
   </el-dialog>
 </template>
 
+<style>
+.el-dialog.drama-detail-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 2 * max(12px, env(safe-area-inset-top), env(safe-area-inset-bottom)));
+  overflow: hidden;
+}
+.drama-detail-dialog > .el-dialog__body {
+  display: grid;
+  grid-template-rows: minmax(0, max-content) minmax(min(128px, 28dvh), 1fr);
+  min-height: 0;
+  color: var(--regular);
+  font-size: 13px;
+}
+</style>
+
 <style scoped>
-.drama-details { color: var(--regular); font-size: 13px; overflow-wrap: anywhere; }
+.detail-summary { overflow: auto; overscroll-behavior: contain; }
 .details-title, .detail-state, .detail-actions { display: flex; align-items: center; gap: 8px; }
 .details-title { background: var(--surface-soft); border-radius: 12px; padding: 10px; color: var(--text-secondary); }
 .details-title strong { display: block; color: var(--ink); font-size: 16px; }
 .detail-image { width: 76px; height: 55px; }
 .detail-state { margin-left: auto; white-space: nowrap; gap: 4px; color: var(--ink); }
-.detail-rows { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 18px 0; }
+.detail-rows { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 18px 0 0; }
 .detail-rows dt { color: var(--text-secondary); }
 .detail-rows dd { margin: 0; }
 .detail-rows .el-button { margin-left: 8px; }

@@ -41,10 +41,10 @@ const {
   confirmStopCompleted, handleSyncSavepathSnapshots, handleSyncSingleSnapshot,
 } = useDramaMaintenance(loadData)
 const {
-  runLogDialog, runAllDialog, isAggregateRunning, isRunning,
+  runLogDialog, runAllDialog, isAggregateRunning, isRunning, runningStage,
   handleRun, confirmRunAll, stopRunLogStream, stopRunAllStream,
 } = useDramaExecutions(tasks, loadData)
-const { filters, rows, tabs, stats, drives, resetFilters } = useDramaCollection(tasks, destination, isRunning)
+const { filters, rows, tabs, stats, drives, resetFilters } = useDramaCollection(tasks, destination, runningStage)
 
 const nextCheck = computed(() => {
   const setting = scheduler.value

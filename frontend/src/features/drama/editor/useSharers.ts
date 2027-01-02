@@ -3,6 +3,7 @@ import { fetchSharerFilterSettings } from '@/features/settings/filters'
 export type SharerCommand = 'prefer' | 'unprefer' | 'block' | 'unblock'
 
 export function useSharers() {
+  const previewCacheMinutes = ref(0)
   const sharerFilterConfig = reactive({
     preferred: [] as string[],
     blocked: [] as string[],
@@ -11,9 +12,10 @@ export function useSharers() {
   async function loadSharerFilterConfig() {
     try {
       const data = await fetchSharerFilterSettings()
+      previewCacheMinutes.value = data.transfer_preview_cache_minutes ?? 10
       sharerFilterConfig.preferred = (data.preferred_sharers || '').split('|').map((s: string) => s.trim()).filter(Boolean)
       sharerFilterConfig.blocked = (data.blocked_sharers || '').split('|').map((s: string) => s.trim()).filter(Boolean)
-    } catch { /* ignore */ }
+    } catch { previewCacheMinutes.value = 0 }
   }
 
   function isSharerPreferred(name: string): boolean {
@@ -56,5 +58,5 @@ export function useSharers() {
     }
   }
 
-  return { loadSharerFilterConfig, isSharerPreferred, isSharerBlocked, update }
+  return { loadSharerFilterConfig, previewCacheMinutes, isSharerPreferred, isSharerBlocked, update }
 }

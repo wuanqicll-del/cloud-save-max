@@ -8,6 +8,7 @@ from typing import Any
 from treelib import Tree
 
 from app.extensions.runtime.execution_log import ExecutionLog
+from app.services.drama.activity import mark_transferring
 from app.services.drama.filters import ShareDirectoryCache, ShareFilters, beijing_file_date
 from app.services.drives.items import (
     is_dir as _is_dir,
@@ -277,6 +278,7 @@ class DramaTaskExecutor:
                 plan = [item for item in plan if item.target_name not in staged]
             self.drive.line(f'待转存文件数: {len(plan)}')
             if plan:
+                mark_transferring(self.task_data.get('task_uid'))
                 self.drive.set_stage('save_file')
                 saved_fids = self.drive.save_files(pwd_id=str(pwd_id), stoken=str(stoken),
                                                        dest_root_fid=dest_root_fid, plan=plan)

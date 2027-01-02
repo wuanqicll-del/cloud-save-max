@@ -93,6 +93,7 @@ class TaskOut(BaseModel):
     poster_path: str | None = None
     backdrop_path: str | None = None
     drama_update_progress: DramaUpdateProgressOut | None = None
+    drama_stage: str | None = None
     aggregate_progress: dict[str, Any] | None = None
     enabled: bool
     addition: dict[str, Any] = {}

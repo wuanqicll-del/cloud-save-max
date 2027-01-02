@@ -15,7 +15,27 @@ from app.models.task import Task
 # Ordinary drama runs only persist their execution record after the transfer.
 _activity_lock = Lock()
 _active_runs = Counter()
+_transferring: set[str] = set()
 _deleting = set()
+
+
+def mark_transferring(uid: str) -> None:
+    with _activity_lock:
+        if _active_runs[uid]:
+            _transferring.add(uid)
+
+
+def drama_stage(uid: str, pending: dict | None) -> str | None:
+    with _activity_lock:
+        if not _active_runs[uid]:
+            return None
+        if pending:
+            if pending['stage'] != 'transfer':
+                return None
+            # Reconciliation can resume a saved batch without a new save_file event.
+            if pending.get('intent') or pending.get('files') or pending.get('primary'):
+                return 'transfer'
+        return 'transfer' if uid in _transferring else 'search'
 
 
 def reserve_drama_deletion(db: Session, uid: str) -> None:
@@ -50,3 +70,4 @@ def running_drama(db: Session, task: Task):
             _active_runs[uid] -= 1
             if not _active_runs[uid]:
                 del _active_runs[uid]
+                _transferring.discard(uid)

@@ -5,7 +5,7 @@ import type { DriveBrowseItem } from '@/features/drives/types'
 import type { DramaForm, DriveDestination } from './dramaForm'
 import { saveAccount, savePath } from './dramaForm'
 import { formatSize, formatTs } from '@/utils/fileDisplay'
-import { useDirectoryBack } from '@/plugins/mobileLayers'
+import { usePickerBack } from '@/plugins/mobileLayers'
 
 const props = defineProps<{
   state: DriveDestination & Pick<DramaForm, 'shareurl' | 'taskname'>
@@ -15,6 +15,7 @@ const props = defineProps<{
   hint: string
 }>()
 const { state } = props
+usePickerBack()
 
 const drivePicker = reactive({
   visible: false,
@@ -68,7 +69,6 @@ function currentDrivePathLabel() {
 }
 
 let requestVersion = 0
-useDirectoryBack(() => drivePicker.paths.length, driveGoBack)
 
 async function browseDriveDir(dir_path: string) {
   const version = ++requestVersion
