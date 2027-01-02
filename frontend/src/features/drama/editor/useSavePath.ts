@@ -90,8 +90,6 @@ export function useSavePath(
     applying: false,
     touched: false,
     lastApplied: '' as string,
-    tasksLoading: false,
-    tasks: null as TaskItem[] | null,
     tmdbDetailCache: {} as Record<string, any>,
   })
 
@@ -127,20 +125,11 @@ export function useSavePath(
     return null
   }
 
-  async function ensureTasksLoaded() {
-    if (saveAuto.tasks) return saveAuto.tasks
-    if (saveAuto.tasksLoading) return saveAuto.tasks || []
-    saveAuto.tasksLoading = true
-    try {
-      const data = await fetchTasks()
-      saveAuto.tasks = Array.isArray(data) ? data : []
-      return saveAuto.tasks
-    } catch {
-      saveAuto.tasks = []
-      return saveAuto.tasks
-    } finally {
-      saveAuto.tasksLoading = false
-    }
+  let tasksPromise: Promise<TaskItem[]> | undefined
+  function ensureTasksLoaded() {
+    return tasksPromise ??= fetchTasks()
+      .then(data => Array.isArray(data) ? data : [])
+      .catch(() => [])
   }
 
   async function getTmdbDetailForCurrent() {
@@ -160,24 +149,29 @@ export function useSavePath(
     }
   }
 
+  const selection = computed(() => [state.taskname, state.tmdb_id, state.tmdb_media_type, state.account_choice] as const)
+
   async function autoFillSavepath(runId: number) {
-    if (!props.modelValue) return
-    if (runId !== shareAuto.runId) return
-    if (saveAuto.touched) return
-    const currentSave = String(state.savepath || '').trim()
+    const selected = selection.value
+    const { savepath, shareurl } = state
+    const stillCurrent = () => props.modelValue && !state.aggregate && runId === shareAuto.runId
+      && selection.value === selected && state.shareurl === shareurl
+      && !saveAuto.touched && state.savepath === savepath
+    if (!stillCurrent()) return
+    const currentSave = String(savepath || '').trim()
     if (currentSave && currentSave !== saveAuto.lastApplied) return
 
     const dt = currentDriveType()
     if (!dt) return
 
     const all = await ensureTasksLoaded()
-    if (runId !== shareAuto.runId) return
+    if (!stillCurrent()) return
 
     const candidates = (all || []).filter((t) => driveTypeForTask(t) === dt && String(t.savepath || '').trim())
     if (!candidates.length) return
 
     const detail = await getTmdbDetailForCurrent()
-    if (runId !== shareAuto.runId) return
+    if (!stillCurrent()) return
 
     const mt = String(state.tmdb_media_type || '').toLowerCase()
     const category = categoryFromTmdb(mt, detail)
@@ -299,16 +293,13 @@ export function useSavePath(
       (value) => {
         if (!props.modelValue || state.aggregate) return
         const url = String(value || '').trim()
-        if (!url) {
-          autoFill.loading = false
-          return
-        }
+        if (!url) return cancelAutoFill()
         const normalized = normalizeCloud189ShareUrl(url)
         if (normalized?.url && normalized.url !== url) {
           state.shareurl = normalized.url
           return
         }
-        if (url === shareAuto.lastResolved) return
+        if (url === shareAuto.lastResolved) return cancelAutoFill()
         if (shareAuto.timer) clearTimeout(shareAuto.timer)
         shareAuto.runId += 1
         const runId = shareAuto.runId
@@ -328,7 +319,7 @@ export function useSavePath(
     )
 
     watch(
-      () => [state.taskname, state.tmdb_id, state.tmdb_media_type, state.account_choice] as const,
+      selection,
       () => {
         if (!props.modelValue || state.aggregate) return
         if (!String(state.shareurl || '').trim()) return
