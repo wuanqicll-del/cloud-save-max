@@ -4,11 +4,12 @@ import inspect
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, Callable, TypeVar
 
 from app.core.settings import settings
 from app.extensions.runtime.retry_utils import RetryResult, is_transient_error, retry_call, summarize_payload
-from app.services.drives.items import is_dir as _is_dir, item_fid as _get_fid, item_name as _get_name
+from app.services.drives.items import is_dir as _is_dir, item_fid as _get_fid, item_name as _get_name, item_size
 
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,9 @@ class DriveTransfer:
             action=action,
             fn=fn,
             validate=validate,
-            attempts=int(getattr(settings, "drama_runtime_retry_max_attempts", 3) or 3),
+            # 百度改名会改变路径标识，重试前必须先回读目录。
+            attempts=1 if action == "rename" and getattr(self.adapter, "DRIVE_TYPE", "") == "baidu"
+            else int(getattr(settings, "drama_runtime_retry_max_attempts", 3) or 3),
             backoff_seconds=float(getattr(settings, "drama_runtime_retry_backoff_seconds", 1.0) or 1.0),
             max_backoff_seconds=float(getattr(settings, "drama_runtime_retry_max_backoff_seconds", 8.0) or 8.0),
             jitter_ratio=float(getattr(settings, "drama_runtime_retry_jitter_ratio", 0.2) or 0.2),
@@ -287,14 +290,34 @@ class DriveTransfer:
             self.line(f"FAIL: 重命名失败 {origin} → {target} err={str(exc).strip() or type(exc).__name__}")
             return False
 
-    def _destination_filenames(self, dest_fid: str) -> dict[str, str]:
+    def _destination_entries(self, dest_fid: str) -> dict[str, dict]:
         listing = self.list_directory(dest_fid)
         items = ((listing or {}).get("data") or {}).get("list") or []
-        return {fid: _get_name(row) for row in items if not _is_dir(row) and (fid := _get_fid(row).strip())}
+        return {fid: row for row in items if (fid := _get_fid(row).strip())}
+
+    def _rename_state(self, entries, dest_fid, fid, origin, target, size):
+        current = entries.get(fid)
+        if getattr(self.adapter, "DRIVE_TYPE", "") != "baidu":
+            return "done" if current and not _is_dir(current) and _get_name(current) == target else "retry"
+
+        # 百度用完整路径作为 fid。只有原文件仍在且新路径未被占用时才可再次改名。
+        root = PurePosixPath(dest_fid)
+        if (not root.is_absolute() or PurePosixPath(fid).parent != root
+                or PurePosixPath(fid).name != origin or PurePosixPath(target).name != target
+                or target in (".", "..") or not size or size <= 0):
+            return "unknown"
+        renamed = entries.get(str(root / target))
+        if (current and not renamed and not _is_dir(current)
+                and _get_name(current) == origin and item_size(current) == size):
+            return "retry"
+        if (not current and renamed and not _is_dir(renamed)
+                and _get_name(renamed) == target and item_size(renamed) == size):
+            return "done"
+        return "unknown"
 
     def rename_files(self, *, saved_fids: list[str], plan: list[DramaPlanItem], dest_root_fid: str) -> None:
         dest_root_fid = str(dest_root_fid or "").strip()
-        attempted: list[tuple[str, str, str]] = []
+        attempted: list[tuple[str, str, str, int | None]] = []
         failed: set[str] = set()
 
         for raw_fid, entry in zip(saved_fids, plan):
@@ -305,7 +328,7 @@ class DriveTransfer:
             target = str(entry.target_name or "")
             if not origin or not target or origin == target:
                 continue
-            attempted.append((fid, origin, target))
+            attempted.append((fid, origin, target, entry.size))
             self.line(f"重命名：{origin} → {target}")
             if not self._rename_one(fid=fid, origin=origin, target=target):
                 failed.add(fid)
@@ -314,17 +337,18 @@ class DriveTransfer:
             return
 
         try:
-            fid_name = self._destination_filenames(dest_root_fid)
+            entries = self._destination_entries(dest_root_fid)
         except Exception as exc:
             self.line(f"INFO: 重命名校验失败，无法读取目标目录 err={str(exc).strip() or type(exc).__name__}")
-            fid_name = {}
+            entries = {}
 
         need_retry: list[tuple[str, str, str]] = []
-        for fid, origin, target in attempted:
-            current = fid_name.get(fid)
-            if current == target:
-                continue
-            need_retry.append((fid, origin, target))
+        for fid, origin, target, size in attempted:
+            state = self._rename_state(entries, dest_root_fid, fid, origin, target, size)
+            if state == "retry":
+                need_retry.append((fid, origin, target))
+            elif state == "unknown":
+                self.line(f"百度重命名结果未确认，跳过重试：{origin} → {target}")
 
         retry_success = 0
         retry_failed = 0
@@ -340,13 +364,15 @@ class DriveTransfer:
         final_ok = 0
         final_failed = 0
         try:
-            fid_name = self._destination_filenames(dest_root_fid)
-            for fid, _origin, target in attempted:
-                if fid_name.get(fid) == target:
+            entries = self._destination_entries(dest_root_fid)
+            for fid, origin, target, size in attempted:
+                if self._rename_state(entries, dest_root_fid, fid, origin, target, size) == "done":
                     final_ok += 1
                 else:
                     final_failed += 1
         except Exception:
+            if getattr(self.adapter, "DRIVE_TYPE", "") == "baidu":
+                raise RuntimeError("百度重命名结果未确认，请重新核对保存目录")
             final_ok = len(attempted) - len(failed)
             final_failed = len(failed)
 
