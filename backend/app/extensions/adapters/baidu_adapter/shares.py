@@ -46,6 +46,14 @@ class BaiduShares(BaiduClient):
 
         return pwd_id, passcode, pdir_fid, paths
 
+    def _share_access_error(self, share_url: str, passcode: str) -> int:
+        # 百度公开分享无须提取码，验证接口可能返回 4。
+        response = self._api_access_shared(share_url, passcode)
+        if not isinstance(response, dict) or not {"errno", "error_code"}.intersection(response):
+            return 1
+        errno = int(response.get("errno") or response.get("error_code") or 0)
+        return 0 if errno == 4 and not passcode else errno
+
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         """获取分享令牌（验证分享链接有效性）"""
         if not self._session:
@@ -53,7 +61,8 @@ class BaiduShares(BaiduClient):
 
         try:
             share_url = f"https://pan.baidu.com/s/{pwd_id}"
-            self._api_access_shared(share_url, passcode)
+            if errno := self._share_access_error(share_url, passcode):
+                return {"status": 400, "code": errno, "message": self._get_error_message(errno)}
             return {
                 "status": 200,
                 "code": 0,
@@ -211,7 +220,8 @@ class BaiduShares(BaiduClient):
             passcode = parts[1] if len(parts) > 1 else ""
 
             share_url = f"https://pan.baidu.com/s/{share_id}"
-            self._api_access_shared(share_url, passcode)
+            if errno := self._share_access_error(share_url, passcode):
+                return {"code": errno, "message": self._get_error_message(errno), "data": {"list": []}}
 
             # 获取分享数据
             shared_data = self._api_shared_paths(share_url)

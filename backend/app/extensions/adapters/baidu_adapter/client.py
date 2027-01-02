@@ -77,6 +77,7 @@ class BaiduClient(BaseCloudDriveAdapter):
         -9: "文件不存在或已被删除",
         -62: "需要输入验证码",
         -65: "访问频率过高，请稍后重试",
+        429: "百度请求受限，请稍后重试",
         -1: "分享链接不存在",
         -3: "转存文件数超过限制",
         -7: "分享文件夹等待审核中",
@@ -259,6 +260,8 @@ class BaiduClient(BaseCloudDriveAdapter):
         headers["Referer"] = init_url
 
         resp = self._request("POST", url, params=params, headers=headers, data=data)
+        if resp.status_code == 429:
+            return {"errno": 429}
 
         # 更新 cookies
         self._session.cookies.update(resp.cookies.get_dict())
