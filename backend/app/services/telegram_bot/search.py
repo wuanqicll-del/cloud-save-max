@@ -167,7 +167,7 @@ def show_search_results(bot: TelegramBotHandler, db: Session, chat_id: int, *, k
     current = load_session_data(db, chat_id=chat_id, user_id=bot.config.user_id)
     current_ctx = dict(current.context or {})
     selected_tmdb = dict(current_ctx.get("selected_tmdb") or {})
-    payload = {"items": results, "selected_tmdb": selected_tmdb}
+    payload = {"items": results, "selected_tmdb": selected_tmdb, "message": current_ctx.get("search_message")}
     mid = bot._edit_or_send(
         chat_id,
         search_results_message(keyword, payload, page=page, page_size=6, replace_mode=bool(replace_task_id)),
@@ -183,6 +183,7 @@ def show_search_results(bot: TelegramBotHandler, db: Session, chat_id: int, *, k
         context={
             "keyword": keyword,
             "results": results,
+            "search_message": payload["message"],
             "replace_task_id": replace_task_id or 0,
             "page": page,
             "selected_tmdb": selected_tmdb,
@@ -227,7 +228,7 @@ def run_search_resources(
         db,
         chat_id=chat_id,
         user_id=bot.config.user_id,
-        context={**ctx, "selected_tmdb": dict(selected_tmdb or {})},
+        context={**ctx, "search_message": result.get("message") if not result.get("items") else None},
         last_message_id=loading_mid or message_id,
     )
     db.commit()

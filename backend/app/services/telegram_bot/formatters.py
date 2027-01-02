@@ -441,6 +441,8 @@ def search_results_message(keyword: str, payload: dict[str, Any], *, page: int, 
             lines.append(f"   {selected_tmdb.get('progress_text')}")
     if payload.get("message"):
         lines.append(f"ℹ️ {payload.get('message')}")
+        if not items:
+            return truncate("\n".join(lines))
     if not sliced:
         lines.append("")
         lines.append("暂无结果")
