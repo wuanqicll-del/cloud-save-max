@@ -68,9 +68,11 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
 
             share_url = f"https://pan.baidu.com/s/{share_id}"
             remote_dir = self._resolve_fid_to_path(to_pdir_fid if to_pdir_fid else "0")
+            if not remote_dir or (remote_dir == '/' and to_pdir_fid not in ('0', '/')):
+                return {"code": 1, "message": "无法定位目标目录，已停止转存", "data": {}}
 
             # --- 记录转存前目标目录的文件列表 ---
-            before_dir = self.ls_dir(to_pdir_fid or "0")
+            before_dir = self.ls_dir(remote_dir)
             existing = (before_dir.get("data") or {}).get("list")
             if (before_dir.get("code") not in (0, "0") or not isinstance(existing, list)
                     or any(not isinstance(item, dict) or not item.get("fid") for item in existing)):
@@ -78,12 +80,9 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
             before_items = {item["fid"] for item in existing}
 
             # 访问分享并获取元数据
-            if errno := self._share_access_error(share_url, passcode):
+            errno, shared_data = self._open_share(share_url, passcode)
+            if errno:
                 return {"code": errno, "message": self._get_error_message(errno), "data": {}}
-            shared_data = self._api_shared_paths(share_url)
-
-            if not shared_data or int(shared_data.get("errno") or shared_data.get("error_code") or 0):
-                return {"code": 1, "message": "无法获取分享信息", "data": {}}
 
             uk = shared_data.get("share_uk") or shared_data.get("uk")
             if uk:
@@ -104,7 +103,7 @@ class BaiduAdapter(BaiduFiles, BaiduShares):
             time.sleep(5)
             name_to_new_fid = {}  # {file_name: new_fid}
             try:
-                after_dir = self.ls_dir(to_pdir_fid if to_pdir_fid else "0")
+                after_dir = self.ls_dir(remote_dir)
                 if after_dir.get("code") == 0:
                     for item in after_dir.get("data", {}).get("list", []):
                         fid = item.get("fid", "")

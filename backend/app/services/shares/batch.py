@@ -28,7 +28,7 @@ from app.services.shares.batch_cache import (
     purge_old_preview_batch_cache,
     upsert_preview_batch_cache,
 )
-from app.services.shares.listings import preview_accounts, unique_urls, share_author
+from app.services.shares.listings import preview_accounts, unique_urls, share_author, valid_detail
 from app.services.shares.validation import clear_validation_cache
 
 
@@ -109,6 +109,9 @@ def _auto_resolve_latest_video(adapter, pwd_id: str, stoken: str, start_fid: str
     latest: dict | None = None
     for _depth in range(10):
         detail = adapter.get_detail(pwd_id, stoken, current_fid)
+        if adapter.DRIVE_TYPE == 'baidu' and not valid_detail(detail):
+            message = detail.get('message') if isinstance(detail, dict) else None
+            raise ValueError(message or '百度分享目录读取失败')
         raw_items = (((detail or {}).get("data") or {}).get("list")) or []
         dirs = []
         videos = []
@@ -316,6 +319,11 @@ def preview_share_batch(db: Session, payload: SharePreviewBatchIn) -> tuple[Shar
                 except Exception as exc:
                     out = SharePreviewBatchItemOut(shareurl=url, drive_type=drive_type, ok=False, message=_safe_error(exc))
                 items.append(out)
+                # Only explicit expiry or removal is stable across accounts and retries.
+                if drive_type == 'baidu' and not out.ok and not any(
+                    reason in (out.message or '') for reason in ('分享链接不存在', '分享链接已过期', '分享链接已失效')
+                ):
+                    continue
                 _share_preview_batch_cache_set(shareurl=url, item=out)
                 try:
                     if _short_tx(

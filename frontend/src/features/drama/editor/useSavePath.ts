@@ -21,7 +21,7 @@ function cleanSavepathBase(savepath: string, taskname: string) {
   if (!p) return ''
   const name = String(taskname || '').trim()
   if (!name) return p
-  // 仅在上一级能匹配旧任务名时去掉季目录，否则保留用户的原路径。
+  // Preserve custom season-like folders unless the parent matches the previous title.
   const base = p.replace(/\/(?:S|Season\s*)\d{1,3}$/i, '')
   const parts = base.split('/').filter(Boolean)
   const last = String(parts.at(-1) || '')

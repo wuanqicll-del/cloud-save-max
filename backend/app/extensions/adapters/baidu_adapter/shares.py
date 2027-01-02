@@ -5,7 +5,7 @@ import logging
 from typing import Dict, List, Tuple, Optional, Any
 from urllib.parse import unquote
 
-from .client import BaiduClient
+from .client import BaiduClient, bounded_listing
 
 logger = logging.getLogger(__package__)
 
@@ -46,13 +46,31 @@ class BaiduShares(BaiduClient):
 
         return pwd_id, passcode, pdir_fid, paths
 
-    def _share_access_error(self, share_url: str, passcode: str) -> int:
-        # 百度公开分享无须提取码，验证接口可能返回 4。
+    def _open_share(self, share_url: str, passcode: str, *, verify_only=False) -> Tuple[int, Dict]:
         response = self._api_access_shared(share_url, passcode)
-        if not isinstance(response, dict) or not {"errno", "error_code"}.intersection(response):
-            return 1
+        if not isinstance(response, dict) or all(response.get(k) in (None, '') for k in ('errno', 'error_code')):
+            return 1, {}
         errno = int(response.get("errno") or response.get("error_code") or 0)
-        return 0 if errno == 4 and not passcode else errno
+        if errno and (errno != 4 or passcode):
+            return errno, {}
+        if verify_only and not errno:
+            return 0, {}
+
+        # Code 4 alone cannot distinguish a public share from a missing passcode.
+        data = self._api_shared_paths(share_url)
+        if not isinstance(data, dict):
+            return errno or 1, {}
+        page_error = int(data.get('errno') or data.get('error_code') or 0)
+        if page_error:
+            return page_error, {}
+        files = data.get('file_list')
+        if isinstance(files, dict):
+            files = files.get('list')
+        if not (data.get('share_uk') or data.get('uk')) or not data.get('shareid') or not isinstance(files, list):
+            return errno or 1, {}
+        if errno and not any(isinstance(item, dict) and item.get('fs_id') for item in files):
+            return errno, {}
+        return 0, data
 
     def get_stoken(self, pwd_id: str, passcode: str = "") -> Dict:
         """获取分享令牌（验证分享链接有效性）"""
@@ -61,7 +79,8 @@ class BaiduShares(BaiduClient):
 
         try:
             share_url = f"https://pan.baidu.com/s/{pwd_id}"
-            if errno := self._share_access_error(share_url, passcode):
+            errno, _ = self._open_share(share_url, passcode, verify_only=True)
+            if errno:
                 return {"status": 400, "code": errno, "message": self._get_error_message(errno)}
             return {
                 "status": 200,
@@ -84,7 +103,7 @@ class BaiduShares(BaiduClient):
                     "message": self._get_error_message(errno),
                 }
 
-        return {"status": 400, "code": 1, "message": "分享链接无效或已失效"}
+        return {"status": 503, "code": 1, "message": "百度分享验证请求失败，请稍后重试"}
 
     def _list_shared_directory(self, path, uk, share_id):
         return self._list_pages(
@@ -147,10 +166,7 @@ class BaiduShares(BaiduClient):
                 if len(visited) >= 256:
                     raise ValueError("分享目录过多，无法核对指定目录，请缩小分享范围")
                 visited.add(current_path)
-                try:
-                    items = self._list_shared_directory(current_path, uk, share_id)
-                except Exception as exc:
-                    raise ValueError("百度分享子目录读取不完整，无法定位指定目录") from exc
+                items = self._list_shared_directory(current_path, uk, share_id)
 
                 for item in items:
                     item_fid = str(item.get("fs_id", ""))
@@ -173,6 +189,7 @@ class BaiduShares(BaiduClient):
         )
         return "", []
 
+    @bounded_listing()
     def _resolve_share_path(
         self,
         share_url: str,
@@ -213,6 +230,7 @@ class BaiduShares(BaiduClient):
             logger.error(f"[Baidu] _resolve_share_path 失败: {e}")
             return []
 
+    @bounded_listing()
     def get_detail(
         self,
         pwd_id: str,
@@ -231,18 +249,9 @@ class BaiduShares(BaiduClient):
             passcode = parts[1] if len(parts) > 1 else ""
 
             share_url = f"https://pan.baidu.com/s/{share_id}"
-            if errno := self._share_access_error(share_url, passcode):
+            errno, shared_data = self._open_share(share_url, passcode)
+            if errno:
                 return {"code": errno, "message": self._get_error_message(errno), "data": {"list": []}}
-
-            # 获取分享数据
-            shared_data = self._api_shared_paths(share_url)
-            if not shared_data:
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {"list": [], "full_path": []},
-                    "metadata": {"_total": 0},
-                }
 
             uk = shared_data.get("share_uk") or shared_data.get("uk")
             if uk:
@@ -254,45 +263,24 @@ class BaiduShares(BaiduClient):
             if isinstance(file_list, dict):
                 file_list = file_list.get("list", [])
 
-            if not file_list:
-                return {
-                    "code": 0,
-                    "message": "success",
-                    "data": {"list": [], "full_path": []},
-                    "metadata": {"_total": 0},
-                }
-
             # 解析 pdir_fid
             is_root = not pdir_fid or pdir_fid in ("0", "/")
-            remote_path = ""
             full_path = []
-
             if is_root:
-                # 根目录使用第一个文件的路径的父目录
-                first_item = file_list[0]
-                first_path = self._get_item_path(first_item)
-                remote_path = "/".join(first_path.split("/")[:-1]) or "/"
-            elif pdir_fid.startswith("/"):
-                remote_path = pdir_fid
-            elif pdir_fid.isdigit():
-                # 通过 BFS 一次性获取路径和面包屑
-                path_str, breadcrumb = self._bfs_share_tree(
-                    file_list, uk, share_id_num, bdstoken, pdir_fid
-                )
-                if not path_str:
-                    raise ValueError("无法定位分享子目录，请重新选择")
-                remote_path = path_str
-                if fetch_share_full_path:
-                    full_path = breadcrumb
-            else:
-                raise ValueError("无法识别百度分享目录标识")
-
-            # 获取文件列表
-            if is_root:
-                # 根目录直接使用 file_list
                 folder_files = file_list
             else:
-                # 子目录通过 API 获取
+                if pdir_fid.startswith("/"):
+                    remote_path = pdir_fid
+                elif pdir_fid.isdigit():
+                    remote_path, breadcrumb = self._bfs_share_tree(
+                        file_list, uk, share_id_num, bdstoken, pdir_fid
+                    )
+                    if not remote_path:
+                        raise ValueError("无法定位分享子目录，请重新选择")
+                    if fetch_share_full_path:
+                        full_path = breadcrumb
+                else:
+                    raise ValueError("无法识别百度分享目录标识")
                 folder_files = self._list_shared_directory(remote_path, uk, share_id_num)
 
             if not folder_files:

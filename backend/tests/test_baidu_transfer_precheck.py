@@ -9,7 +9,7 @@ class TransferPrecheckTest(unittest.TestCase):
         self.drive = BaiduAdapter.__new__(BaiduAdapter)
         self.drive._session = Mock()
         self.drive._api_access_shared = Mock(return_value={"errno": 0})
-        self.drive._api_shared_paths = Mock(return_value={"shareid": 1, "uk": 2})
+        self.drive._api_shared_paths = Mock(return_value={"shareid": 1, "uk": 2, "file_list": [{"fs_id": 2}]})
         self.drive._api_transfer_shared_paths = Mock(return_value={"errno": 0})
         self.drive.ls_dir = Mock(return_value={"code": 0, "data": {"list": []}})
         sleep = patch("app.extensions.adapters.baidu_adapter.time.sleep")
@@ -18,6 +18,20 @@ class TransferPrecheckTest(unittest.TestCase):
 
     def save(self, password=""):
         return self.drive.save_file(["2"], ["2"], "/dest", "s", "s:" + password, ["demo.mkv"])
+
+    def test_missing_password_requires_readable_public_files(self):
+        self.drive._api_access_shared.return_value = {"errno": 4}
+        for data in ({}, {"shareid": 1, "uk": 2, "file_list": []}, {"errno": 429}):
+            self.drive._api_shared_paths.return_value = data
+            self.assertNotEqual(self.drive.get_stoken('s')['code'], 0)
+            self.assertNotEqual(self.save()['code'], 0)
+        self.drive._api_transfer_shared_paths.assert_not_called()
+
+    def test_missing_target_never_falls_back_to_root(self):
+        self.drive._resolve_fid_to_path = Mock(return_value='/')
+        self.assertNotEqual(self.save()['code'], 0)
+        self.drive.ls_dir.assert_not_called()
+        self.drive._api_transfer_shared_paths.assert_not_called()
 
     def test_unreadable_destination(self):
         for before in ({"code": 1}, {"code": 0, "data": {}},

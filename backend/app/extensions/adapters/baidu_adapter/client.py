@@ -6,6 +6,8 @@ import time
 import random
 import logging
 import hashlib
+from contextlib import contextmanager
+from contextvars import ContextVar
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Any
 from urllib.parse import urlparse
@@ -18,6 +20,21 @@ logger = logging.getLogger(__package__)
 
 PCS_BAIDU_COM = "https://pcs.baidu.com"
 PAN_BAIDU_COM = "https://pan.baidu.com"
+
+_listing_budget = ContextVar('baidu_listing_budget', default=None)
+
+
+@contextmanager
+def bounded_listing():
+    # Nested directory lookups and pagination share one budget per operation.
+    if _listing_budget.get() is not None:
+        yield
+        return
+    token = _listing_budget.set((time.monotonic() + 35, 128))
+    try:
+        yield
+    finally:
+        _listing_budget.reset(token)
 
 PCS_UA = "softxm;netdisk"
 PAN_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/77.0.3865.75 Safari/537.36"
@@ -73,7 +90,7 @@ class PanNode:
 
 
 class _SharePageParser(HTMLParser):
-    """只读取页面内的 JSON 数据块，跳过可执行脚本和外部脚本。"""
+    """Read inline JSON data blocks, never executable or external scripts."""
 
     def __init__(self):
         super().__init__()
@@ -122,12 +139,13 @@ class BaiduClient(BaseCloudDriveAdapter):
         -6: "认证失败，请检查Cookie是否有效",
         -9: "文件不存在或已被删除",
         -62: "需要输入验证码",
-        -65: "访问频率过高，请稍后重试",
-        429: "百度请求受限，请稍后重试",
+        -65: "百度请求被限流，请稍后重试",
+        429: "百度请求被限流，请稍后重试",
         -1: "分享链接不存在",
         -3: "转存文件数超过限制",
         -7: "分享文件夹等待审核中",
         -21: "您的账户被锁定",
+        1: "百度分享响应解析失败，请稍后重试",
         2: "参数错误",
         4: "分享提取码错误",
         12: "转存文件失败",
@@ -203,6 +221,14 @@ class BaiduClient(BaseCloudDriveAdapter):
         if not self._session:
             raise Exception("Session 未初始化，请检查 Cookie")
         self._throttle_request()
+        timeout = 30
+        budget = _listing_budget.get()
+        if budget is not None:
+            deadline, remaining = budget
+            timeout = min(timeout, deadline - time.monotonic())
+            if remaining <= 0 or timeout <= 0:
+                raise TimeoutError("百度目录读取超时或请求过多，请缩小分享范围")
+            _listing_budget.set((deadline, remaining - 1))
         if params is None:
             params = {}
         if params:
@@ -218,9 +244,11 @@ class BaiduClient(BaseCloudDriveAdapter):
                 params=params,
                 headers=headers,
                 data=data,
-                timeout=30,
+                timeout=timeout,
                 **kwargs,
             )
+            if budget is not None and time.monotonic() >= deadline:
+                raise TimeoutError("百度目录读取超时，请缩小分享范围")
             return resp
         except Exception as e:
             logger.error(f"[Baidu] HTTP 请求失败: {e}")
@@ -235,7 +263,7 @@ class BaiduClient(BaseCloudDriveAdapter):
         return info
 
     def _list_pages(self, fetch, size: int, key: str) -> Dict:
-        """合并同一目录的所有页，不能将不完整的结果交给调用方。"""
+        """Reject partial or inconsistent listings before exposing any results."""
         rows, seen = [], set()
         more, total = False, None
         for page in range(1, 101):
@@ -270,6 +298,7 @@ class BaiduClient(BaseCloudDriveAdapter):
                 return dict(info, list=rows)
         raise ValueError("百度目录分页过多，请选择更小的子目录")
 
+    @bounded_listing()
     def _api_list(self, remotepath: str) -> Dict:
         """调用文件列表 API"""
 
@@ -288,6 +317,8 @@ class BaiduClient(BaseCloudDriveAdapter):
 
         def fetch(page):
             resp = self._request("POST", url, params=dict(params, page=str(page)))
+            if resp.status_code == 429:
+                raise ValueError(self._get_error_message(429))
             return self._check_response(resp.json())
 
         return self._list_pages(fetch, int(params["num"]), "path")
@@ -356,6 +387,8 @@ class BaiduClient(BaseCloudDriveAdapter):
     def _api_shared_paths(self, shared_url: str) -> Dict:
         """获取分享文件列表（从 HTML 解析）"""
         resp = self._request("GET", shared_url, params=None)
+        if resp.status_code == 429:
+            return {"errno": 429}
         html = resp.text
 
         # 更新 cookies
@@ -416,6 +449,8 @@ class BaiduClient(BaseCloudDriveAdapter):
             "showempty": "0",
         }
         resp = self._request("GET", url, params=params)
+        if resp.status_code == 429:
+            return {"errno": 429}
         return self._check_response(resp.json())
 
     def _api_transfer_shared_paths(

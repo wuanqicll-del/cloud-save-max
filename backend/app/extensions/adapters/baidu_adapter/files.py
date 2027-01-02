@@ -5,11 +5,13 @@ import logging
 from typing import Dict, List
 
 from .account import BaiduAccount
+from .client import bounded_listing
 
 logger = logging.getLogger(__package__)
 
 
 class BaiduFiles(BaiduAccount):
+    @bounded_listing()
     def _resolve_fid_to_path(self, fid: str) -> str:
         """
         将 fid 解析为百度网盘 API 可用的路径。
@@ -40,8 +42,8 @@ class BaiduFiles(BaiduAccount):
                 try:
                     info = self._api_list(current_dir)
                     items = info.get("list", [])
-                except Exception as e:
-                    continue
+                except Exception as exc:
+                    raise ValueError(f"无法核对百度目标目录：{exc}") from exc
 
                 for item in items:
                     if str(item.get("fs_id")) == fid:
@@ -57,6 +59,7 @@ class BaiduFiles(BaiduAccount):
         logger.warning(f"[Baidu] 遍历目录树后仍未找到 fid={fid} 对应的路径")
         return "/"
 
+    @bounded_listing()
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
         """列出用户网盘目录内容"""
         if not self._session:
