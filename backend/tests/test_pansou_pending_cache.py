@@ -26,6 +26,19 @@ class PanSouPendingCacheTest(unittest.TestCase):
         self.assertIsNone(message)
         return [row["shareurl"] for row in rows]
 
+    def test_case_and_whitespace_share_one_query_and_cache_entry(self):
+        self.sources['pansou'].config_json = '{"server":"http://pansou","recheck_delay_seconds":0}'
+        self.sources['cloudsaver'] = SimpleNamespace(
+            enabled=True, config_json='{"server":"http://cloudsaver","username":"mock","password":"mock"}')
+        self.get.return_value.json.return_value = {'code': 0, 'data': {'total': 0}}
+        with patch.object(suggestions.CloudSaverClient, 'auto_login_search',
+                          return_value={'success': True, 'data': []}) as search:
+            for name in ('  奔 跑　吧 TV (2026) ', '奔跑吧tv(2026)'):
+                suggestions.fetch_task_suggestions(self.db, name, deep=1, drive_type='baidu', filter_invalid=False)
+            search.assert_called_once_with('奔跑吧tv(2026)')
+            self.get.assert_called_once()
+            self.assertEqual(self.get.call_args.kwargs['params']['kw'], '奔跑吧tv(2026)')
+
     def test_pending_recheck_keeps_results_but_allows_another_search(self):
         link = {"url": "https://pan.baidu.com/s/first", "note": "剧名"}
         late = {"url": "https://pan.baidu.com/s/late", "note": "剧名"}

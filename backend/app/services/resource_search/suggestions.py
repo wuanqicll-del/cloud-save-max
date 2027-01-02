@@ -108,7 +108,7 @@ def fetch_task_suggestions(
     stats: dict[str, int] | None = None,
     outcome: SearchOutcome | None = None,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
-    keyword = str(keyword or "").strip()
+    keyword = "".join(str(keyword or "").split()).lower()
     if len(keyword) < 2:
         return ([], False, None)
     deep = deep or 0
@@ -136,7 +136,7 @@ def fetch_task_suggestions(
         if outcome is not None:
             outcome.error = '请先启用搜索源'
         return [], False, '请先启用搜索源'
-    cache_key = (keyword.lower(), deep, dt_filter, recheck_delay, server, cs_enabled,
+    cache_key = (keyword, deep, dt_filter, recheck_delay, server, cs_enabled,
                  cfg_cs.get('server') if cs_enabled else None, cfg_cs.get('username') if cs_enabled else None)
 
     def cs_search():
@@ -149,11 +149,11 @@ def fetch_task_suggestions(
                 return None
             cs = CloudSaverClient(server)
             cs.set_auth(username=username, password=password, token=token)
-            search = cs.auto_login_search(keyword.lower())
+            search = cs.auto_login_search(keyword)
             if not search.get("success"):
                 return None
             new_token = search.get("new_token") or None
-            results = cs.clean_search_results(search.get("data"), keyword=keyword.lower())
+            results = cs.clean_search_results(search.get("data"), keyword=keyword)
             return (results, new_token)
         except Exception:
             return None
@@ -214,7 +214,7 @@ def fetch_task_suggestions(
                 pansou = PanSouClient(server) if server else None
                 if pansou:
                     batches = pansou.search_batches(
-                        keyword.lower(), refresh=deep == 1, drive_type=dt_filter,
+                        keyword, refresh=deep == 1, drive_type=dt_filter,
                         aggregate=aggregate, recheck_delay_seconds=recheck_delay, cancelled=flight,
                     )
                     first = executor.submit(next, batches, None)
