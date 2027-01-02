@@ -187,6 +187,42 @@ class BaiduClient(BaseCloudDriveAdapter):
             logger.error(f"[Baidu] API 错误: errno={errno}, msg={error_msg}")
         return info
 
+    def _list_pages(self, fetch, size: int, key: str) -> Dict:
+        """合并同一目录的所有页，不能将不完整的结果交给调用方。"""
+        rows, seen = [], set()
+        more, total = False, None
+        for page in range(1, 101):
+            info = fetch(page)
+            if not isinstance(info, dict):
+                raise ValueError("百度目录分页响应异常")
+            errno = int(info.get("errno") or info.get("error_code") or 0)
+            if errno:
+                raise ValueError(self._get_error_message(errno))
+            entries = info.get("list")
+            if not isinstance(entries, list) or (more and not entries):
+                raise ValueError("百度目录分页缺失")
+            for item in entries:
+                identity = str(item.get(key) or "") if isinstance(item, dict) else ""
+                if not identity or identity in seen:
+                    raise ValueError("百度目录分页重复或缺少文件标识")
+                seen.add(identity)
+                rows.append(item)
+
+            flag = str(info.get("has_more", "")).lower()
+            if str(info.get("total")).isdigit():
+                count = int(info["total"])
+                if total is not None and total != count:
+                    raise ValueError("百度目录分页期间文件数发生变化")
+                total = count
+            more = flag in ("1", "true") or (total is not None and len(rows) < total)
+            if not entries and more:
+                raise ValueError("百度目录分页返回空页")
+            if flag in ("0", "false") or (not more and (total is not None or len(entries) < size)):
+                if total is not None and len(rows) != total:
+                    raise ValueError("百度目录分页与声明的文件数不符")
+                return dict(info, list=rows)
+        raise ValueError("百度目录分页过多，请选择更小的子目录")
+
     def _api_list(self, remotepath: str) -> Dict:
         """调用文件列表 API"""
 
@@ -200,11 +236,14 @@ class BaiduClient(BaseCloudDriveAdapter):
             "order": "time",
             "desc": "1",
             "num": "200",
-            "page": "1",
             "dir": remotepath,
         }
-        resp = self._request("POST", url, params=params)
-        return self._check_response(resp.json())
+
+        def fetch(page):
+            resp = self._request("POST", url, params=dict(params, page=str(page)))
+            return self._check_response(resp.json())
+
+        return self._list_pages(fetch, int(params["num"]), "path")
 
     def _api_makedir(self, directory: str) -> Dict:
         """调用创建目录 API"""

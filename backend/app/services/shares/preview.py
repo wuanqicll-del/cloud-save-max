@@ -20,7 +20,7 @@ from app.services.drives.items import (
 )
 from app.services.drives.accounts import get_enabled_account, pick_default_account_name
 from app.services.tmdb.settings import get_or_create_tmdb_setting
-from app.services.shares.listings import share_author
+from app.services.shares.listings import share_author, valid_detail
 
 
 def _destination_files(db, payload, savepath, account_name) -> list[str]:
@@ -124,6 +124,9 @@ def preview_share(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
 
     def read(fid, full):
         response = adapter.get_detail(pwd_id, stoken, fid, fetch_share_full_path=int(full))
+        if drive_type == 'baidu' and not valid_detail(response):
+            message = response.get('message') if isinstance(response, dict) else None
+            raise bad_request('TASK_SHARE_LIST_FAILED', message or '百度分享目录读取失败')
         return (response or {}).get('data')
 
     filters = ShareFilters(payload.model_dump())

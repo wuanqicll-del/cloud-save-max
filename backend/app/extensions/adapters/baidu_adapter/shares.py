@@ -77,6 +77,12 @@ class BaiduShares(BaiduClient):
 
         return {"status": 400, "code": 1, "message": "分享链接无效或已失效"}
 
+    def _list_shared_directory(self, path, uk, share_id):
+        return self._list_pages(
+            lambda page: self._api_list_shared_paths(path, uk, share_id, page=page),
+            100, "fs_id",
+        )["list"]
+
     def _get_item_path(self, item: Dict) -> str:
         """从 item 中获取路径"""
         if "path" in item:
@@ -127,10 +133,9 @@ class BaiduShares(BaiduClient):
             next_queue: List[Tuple[str, List[Dict]]] = []
             for current_path, current_breadcrumb in queue:
                 try:
-                    info = self._api_list_shared_paths(current_path, uk, share_id)
-                    items = info.get("list", [])
-                except Exception as e:
-                    continue
+                    items = self._list_shared_directory(current_path, uk, share_id)
+                except Exception as exc:
+                    raise ValueError("百度分享子目录读取不完整，无法定位指定目录") from exc
 
                 for item in items:
                     item_fid = str(item.get("fs_id", ""))
@@ -276,8 +281,7 @@ class BaiduShares(BaiduClient):
                 folder_files = file_list
             else:
                 # 子目录通过 API 获取
-                info = self._api_list_shared_paths(remote_path, uk, share_id_num)
-                folder_files = info.get("list", [])
+                folder_files = self._list_shared_directory(remote_path, uk, share_id_num)
 
             if not folder_files:
                 return {
