@@ -14,6 +14,14 @@
 
  欢迎提交bug或功能建议
 
+### 界面预览
+
+![电脑端 · 夜间模式](assets/images/desktop-dark.png)
+
+| 手机端 · 日间模式 | 手机端 · 夜间模式 |
+| :---: | :---: |
+| ![手机端 · 日间模式](assets/images/phone-light.png) | ![手机端 · 夜间模式](assets/images/phone-dark.png) |
+
 ## 本项目新增功能（部分，细节的就不说了）
 
 ### 搜索与筛选
