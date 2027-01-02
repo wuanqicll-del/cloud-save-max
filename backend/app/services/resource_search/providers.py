@@ -191,6 +191,7 @@ class PanSouClient:
     def __init__(self, server: str):
         self.server = server.rstrip("/")
         self.session = requests.Session()
+        self.has_pending_sources = False
 
     def search_batches(
         self, keyword: str, refresh: bool = False, *, drive_type: str | None = None,
@@ -259,6 +260,8 @@ class PanSouClient:
             ]
             batch = [row for row in self.format_search_results(items) if row["shareurl"] not in seen]
             seen.update(row["shareurl"] for row in batch)
+            pending = payload.get("pending_sources")
+            self.has_pending_sources = type(pending) is int and pending > 0
             yield batch
 
     def format_search_results(self, search_results: Any) -> list[dict[str, Any]]:
